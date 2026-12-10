@@ -522,6 +522,11 @@ def search_knowledge_base(
                 "source": payload.get("source", "unknown"),
                 "tags": payload.get("tags", [])
             })
+        if sparse_vector is not None and results:
+            # RRF scores are ranks, not similarities: hybrid hits pass the
+            # dense cosine gate, as in search_with_fallback, and only then are
+            # cut to top_k.
+            results = _dense_gate(results, dense_vector, score_threshold)[:top_k]
         return results
     except Exception as e:
         print(f"[CE-ERROR] Qdrant search failed: {e}", file=sys.stderr)

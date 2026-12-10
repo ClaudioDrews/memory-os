@@ -411,8 +411,11 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
 class HybridTests(unittest.TestCase):
     def test_rrf_scores_are_not_cosine_thresholded(self):
         response=Mock();response.json.return_value={'result':{'points':[{'id':'one','score':0.25,'payload':{'text':'memory','source':'wiki'}}]}}
-        with patch.object(ce.requests,'post',return_value=response):
+        # The gate query answers with the dense cosine of that point, not its RRF score.
+        gate=Mock();gate.json.return_value={'result':{'points':[{'id':'one','score':0.71}]}}
+        with patch.object(ce.requests,'post',side_effect=[response,gate]):
             hybrid=ce.search_knowledge_base([0.1],([1],[0.5]),score_threshold=0.55)
+        with patch.object(ce.requests,'post',return_value=response):
             dense=ce.search_knowledge_base([0.1],None,score_threshold=0.55)
         self.assertEqual(len(hybrid),1);self.assertEqual(len(dense),0)
 
