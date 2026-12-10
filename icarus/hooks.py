@@ -347,12 +347,16 @@ _WIKI_SCORE_THRESHOLD = float(os.environ.get("ICARUS_WIKI_SCORE_THRESHOLD", "0.4
 
 
 def _creative_context():
-    """The agent's open questions and learnings (the content of CREATIVE.md).
+    """The agent's open questions and learnings, from Icarus' state file.
 
     Hermes loads MEMORY.md and USER.md into the system prompt but never
     CREATIVE.md, and it ignores what on_session_start returns, so this state
     reaches the model here, on the first turn of each session. Hermes also
     freezes MEMORY.md at session start, so the timing is the same.
+
+    The state comes from state.load_creative() (.icarus-state.json in the
+    Hermes home). CREATIVE.md is written from the same state at the end of
+    each session (state.write_memory_file) and nothing reads it back.
     """
     try:
         creative = state.load_creative()

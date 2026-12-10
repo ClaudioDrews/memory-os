@@ -20,7 +20,7 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 - **Semantic search across your conversations.** Conversations were only searched by keyword. The worker now indexes each exchange of the Hermes session history in Qdrant every 10 minutes (secrets redacted), and recall finds a past conversation from a question worded differently. In the tests, five reworded questions in Portuguese and English each found their conversation; keyword search found none.
 - **Relevance gates on every source.** An unrelated question no longer pulls Fabric entries (the v0.3.0 known limit) or wiki chunks: Fabric needs the question's words, wiki and conversation results need a cosine threshold, and lexical fallback runs only when Qdrant is down. Thresholds are set per embedding model.
 - **Structured facts work out of the box.** `setup.sh` installs and selects Hermes' holographic fact provider (it left Hermes core in v1.0), with facts extracted from what you state. Facts whose trust fell below 0.3 are not injected.
-- **CREATIVE.md reaches the agent**, on each session's first turn; before, nothing loaded it.
+- **The creative block reaches the agent** on each session's first turn, even when the first message has no content words; before, nothing loaded it. It is built from Icarus' state file (`.icarus-state.json` in the Hermes home), which is also written out as `CREATIVE.md` at the end of each session — the block is not read from that file.
 - **Decay works.** The weekly decay scan and a monthly near-duplicate report are scheduled; archived chunks leave recall; recalling a chunk resets its age.
 - **Install fixes.** On a machine where Hermes had not created `state.db` yet, the installer made a copy of an old Hermes schema that Hermes v1.0 refused; it now leaves Hermes' tables to Hermes and repairs a file broken that way. The worker runs as your user, so it can read `~/.hermes` whatever your UID.
 - **Use a multilingual local embedding model.** `nomic-embed-text` could not tell related from unrelated Portuguese text; the local one-liner now uses `qwen3-embedding:0.6b`.
@@ -115,7 +115,7 @@ Compatible with any LLM provider Hermes supports — OpenRouter, OpenAI, Anthrop
 │  LAYER 1 · WORKSPACE                                              │
 │  MEMORY.md · USER.md · CREATIVE.md                               │
 │  → MEMORY.md + USER.md in the system prompt (Hermes)              │
-│  → CREATIVE.md added on each session's first turn (Icarus)        │
+│  → creative state injected on each session's first turn (Icarus)  │
 ├──────────────────────────────────────────────────────────────────┤
 │  LAYER 2 · SESSIONS                                               │
 │  state.db (SQLite + FTS5) + Qdrant conversation index             │
@@ -182,7 +182,7 @@ The result: **memory-zero behavior** despite perfect injection. Every rediscover
 
 | Aspect | Stock Hermes | Memory OS |
 |---|---|---|
-| Workspace memory | MEMORY.md + USER.md | + CREATIVE.md + intelligent injection |
+| Workspace memory | MEMORY.md + USER.md | + creative state (`.icarus-state.json`, also written to CREATIVE.md) + intelligent injection |
 | Session memory | state.db + FTS5 keyword search (`session_search`) | + semantic search over past conversations + automatic injection |
 | Structured facts | Optional provider (holographic), off by default | Installed and selected by setup.sh, wired into recall, gated by trust |
 | Cross-session recall | Limited | Fabric fork + multi-source injection |
