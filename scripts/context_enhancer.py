@@ -75,6 +75,15 @@ REQUEST_TIMEOUT = float(os.environ.get("EMBEDDING_REQUEST_TIMEOUT", "10"))
 EMBEDDING_REQUEST_RETRIES = max(
     0, int(os.environ.get("EMBEDDING_REQUEST_RETRIES", "0"))
 )
+# Budget for one dense embedding call: every attempt and every backoff sleep
+# together. The installer writes EMBEDDING_REQUEST_TIMEOUT=30 with one retry,
+# so an endpoint that accepts the connection and never answers held every turn
+# for about a minute. The per-attempt timeout and the retry count stay upper
+# bounds inside this budget.
+try:
+    EMBEDDING_TOTAL_TIMEOUT = float(os.environ.get("EMBEDDING_TOTAL_TIMEOUT", "15"))
+except ValueError:
+    EMBEDDING_TOTAL_TIMEOUT = 15.0
 
 # FastEmbed BM25 config
 FASTEMBED_VENV = os.environ.get("FASTEMBED_VENV", "")
@@ -275,7 +284,13 @@ def embed_query_with_status(text: str) -> EmbeddingQueryResult:
 
     attempts = EMBEDDING_REQUEST_RETRIES + 1
     error = "embedding_request_failed"
+    deadline = time.monotonic() + EMBEDDING_TOTAL_TIMEOUT
     for attempt in range(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            # The budget is spent: another attempt would outlive it.
+            error = "embedding_timeout"
+            break
         try:
             resp = requests.post(
                 _embedding_endpoint(),
@@ -285,7 +300,7 @@ def embed_query_with_status(text: str) -> EmbeddingQueryResult:
                     "input": text[:MAX_TEXT_LEN],
                     "dimensions": EMBEDDING_DIMS,
                 },
-                timeout=REQUEST_TIMEOUT,
+                timeout=min(REQUEST_TIMEOUT, remaining),
             )
             resp.raise_for_status()
             vector = resp.json()["data"][0]["embedding"]
@@ -308,7 +323,8 @@ def embed_query_with_status(text: str) -> EmbeddingQueryResult:
             )
 
         if attempt + 1 < attempts:
-            time.sleep(min(0.25 * (2 ** attempt), 2.0))
+            # The backoff is part of the budget; the loop ends if none is left.
+            time.sleep(min(0.25 * (2 ** attempt), 2.0, max(0.0, deadline - time.monotonic())))
 
     return EmbeddingQueryResult(None, error)
 

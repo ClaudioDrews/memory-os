@@ -32,6 +32,7 @@ class LocalEmbeddingTests(unittest.TestCase):
             "EMBEDDING_DIMS": ce.EMBEDDING_DIMS,
             "REQUEST_TIMEOUT": ce.REQUEST_TIMEOUT,
             "EMBEDDING_REQUEST_RETRIES": ce.EMBEDDING_REQUEST_RETRIES,
+            "EMBEDDING_TOTAL_TIMEOUT": ce.EMBEDDING_TOTAL_TIMEOUT,
             "SPARSE_QUERY_ENABLED": ce.SPARSE_QUERY_ENABLED,
         }
 
@@ -48,6 +49,8 @@ class LocalEmbeddingTests(unittest.TestCase):
         ce.EMBEDDING_MODEL = "memory-embedding"
         ce.REQUEST_TIMEOUT = 30
         ce.EMBEDDING_REQUEST_RETRIES = 1
+        # Above the per-attempt timeout, which stays the bound here.
+        ce.EMBEDDING_TOTAL_TIMEOUT = 60
 
         result = ce.embed_query_with_status("wiki query")
 

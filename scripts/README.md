@@ -141,7 +141,8 @@ Key variables:
   endpoint and model. `EMBEDDING_API_KEY` is optional for authenticated custom
   endpoints; `OPENROUTER_API_KEY` remains the legacy OpenRouter credential.
 - `EMBEDDING_REQUEST_TIMEOUT` / `EMBEDDING_REQUEST_RETRIES` — bound synchronous
-  query-time retrieval, including local model cold starts.
+  query-time retrieval, including local model cold starts. `EMBEDDING_TOTAL_TIMEOUT`
+  (15 s) is the budget for the whole call: every attempt and backoff sleep together.
 - `ICARUS_SPARSE_QUERY_ENABLED=0` — skip query-time FastEmbed BM25 when it is
   not installed; Qdrant falls back immediately to dense-only search.
 - `WIKI_PATH` — wiki root directory (default: `~/vault/wiki`)

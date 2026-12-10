@@ -96,7 +96,8 @@ search_with_fallback(query, top_k=2, threshold=0.55):
 providers. OpenRouter remains the default and continues to use
 `OPENROUTER_API_KEY`. Query embedding is synchronous so retrieval completes
 before the main LLM receives its prompt; timeout/retry behavior is controlled by
-`EMBEDDING_REQUEST_TIMEOUT` and `EMBEDDING_REQUEST_RETRIES`.
+`EMBEDDING_REQUEST_TIMEOUT` and `EMBEDDING_REQUEST_RETRIES`, inside the total
+budget `EMBEDDING_TOTAL_TIMEOUT` (15 s by default).
 
 ## Injecting into System Prompt
 
