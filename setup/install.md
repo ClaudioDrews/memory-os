@@ -25,14 +25,19 @@ ln -sfn "$(pwd)/icarus" ~/.hermes/plugins/icarus
 
 A plain copy (`cp -r icarus/ ~/.hermes/plugins/icarus/`) is the portable install; it will **not** see later repo edits until recopied.
 
-The plugin runs inside the **Hermes runtime**, which is its own virtual
-environment (`~/.hermes/hermes-agent/venv`) — not your system Python. Its
+The plugin runs inside the **Hermes runtime**, not your system Python. Its
 dependencies come from `requirements.txt` and the Hermes installer ships `uv`,
-so the reliable command is:
+so the reliable command is one of these, depending on the Hermes version:
 
 ```bash
+# Hermes before v1.0: its own venv, uv in ~/.hermes/bin
 ~/.hermes/bin/uv pip install --python ~/.hermes/hermes-agent/venv/bin/python -r requirements.txt
+
+# Hermes v1.0: a standalone interpreter and uv under ~/.hermes/tools (no venv)
+~/.hermes/tools/uv-*/uv pip install --python ~/.hermes/tools/python-*/bin/python3 -r requirements.txt
 ```
+
+If more than one version sits under `~/.hermes/tools`, use the newest.
 
 The scheduled scripts (section 8) run with the **system** `python3` from
 crontab, so they need the same requirements installed there:
@@ -439,6 +444,11 @@ fact_store(action='probe', entity='test')
 
 ### 11. Disable or remove
 
+Stop the Hermes gateway (its service, or the foreground process) before
+removing anything under `~/.hermes`. Deleting `state.db` while a Hermes v1.0
+gateway runs leaves Hermes unable to write (`storage_unavailable`) until the
+gateway is stopped and started again.
+
 **Disable the plugin, keep all memory** (fastest way to stop injection):
 
 ```bash
@@ -465,6 +475,22 @@ docker compose -f docker/docker-compose.yml --env-file ~/.hermes/memory-os-compo
 rm -rf ~/.hermes/plugins/icarus ~/.hermes/scripts/context_enhancer.py
 crontab -l | grep -v -e "memory-os wiki watcher" -e "wiki_continuous_ingest.py" | crontab -
 ```
+
+`setup.sh` also changed three files of the agent's own configuration. They do
+no harm once the plugin is gone, but a clean removal undoes them by hand:
+
+- `~/.hermes/SOUL.md` (or `rulebook.md`): delete the block that starts with
+  `<!-- Memory OS additions — do not duplicate -->`.
+- `~/.hermes/config.yaml`: remove `icarus` from the plugins list. Hermes
+  ignores a missing plugin without a warning, so a leftover entry is easy to
+  miss.
+- `~/.hermes/.env`: the installer appended `FABRIC_DIR`, `ICARUS_EXTRACTION_*`,
+  `EMBEDDING_*`, `COLLECTION_NAME`, `LLM_BACKEND`, `OLLAMA_*`,
+  `HERMES_AGENT_NAME`, `QDRANT_URL`, `REDIS_HOST`, `REDIS_PORT`,
+  `REDIS_PASSWORD`, `WIKI_ROOT`, `WORKER_WIKI_ROOT` and `OPENROUTER_API_KEY`,
+  each only if it was not already there. Check before deleting a line: a key
+  such as `OPENROUTER_API_KEY` may be one Hermes itself uses.
+- `~/.hermes/memory-os-compose.env`: the Compose environment; delete it.
 
 The cron removal matches **both** lines the installer writes: the marker comment
 and the scheduled command. Matching only the marker left the hourly watcher
@@ -507,7 +533,12 @@ what it already indexed, delete them for a genuinely clean slate.
 ## Troubleshooting
 
 ### Qdrant collection shows 0 points
-Check: `EMBEDDING_DIMS=4096` matches collection schema. Mismatch → vectors rejected silently.
+Check that `EMBEDDING_DIMS` matches the size of the existing collection. On a
+mismatch the worker logs `Vector dimension error: expected dim: 4096, got 768`
+(or the reverse), Qdrant answers 400 and the job fails. `setup.sh` does not
+compare the two, so this happens after switching embedding models on a stack
+that already has a collection: delete the collection, or set a new
+`COLLECTION_NAME`, and re-ingest.
 
 ### Fabric entries are truncated
 Check: `ICARUS_EXTRACTION_MAX_TOKENS=4096` in `.env` AND gateway was restarted after setting it.

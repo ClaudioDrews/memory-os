@@ -8,11 +8,17 @@ curl -sSL https://raw.githubusercontent.com/ClaudioDrews/memory-os/main/setup.sh
 
 This installs everything: Docker stack (Redis + Qdrant + Worker), Icarus plugin, SQLite databases, wiki vault, and environment variables. Safe to re-run — all steps are idempotent.
 
-**Requires:** Docker, Python 3.11+, Hermes Agent. The script auto-detects your OpenRouter key and prompts only if missing.
+**Requires:** Docker, Python 3.11+, Hermes Agent. The script auto-detects your OpenRouter key and prompts only if missing. Embeddings default to OpenRouter (`qwen/qwen3-embedding-8b`, paid). With no key and no local endpoint the script stops before starting the stack; to use a local Ollama instead, pass it on the same line:
+
+```bash
+curl -sSL https://raw.githubusercontent.com/ClaudioDrews/memory-os/main/setup.sh | \
+  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768 bash
+```
 
 `setup.sh` installs the Python dependencies for you, into both interpreters that
-need them: the Hermes runtime (`~/.hermes/hermes-agent/venv`, no pip of its own —
-the script uses the `uv` that ships with Hermes) and the system `python3` used by
+need them: the Hermes runtime (`~/.hermes/hermes-agent/venv` before Hermes v1.0,
+`~/.hermes/tools/python-*` from v1.0; no pip of its own — the script uses the
+`uv` that ships with Hermes) and the system `python3` used by
 the scheduled scripts. No `pip` package or sudo is required for that step.
 
 No API key is required if you use a local **embedding** endpoint — see

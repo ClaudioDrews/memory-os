@@ -628,7 +628,6 @@ else
             ok "Mandatory Pre-Action Protocol already in SOUL.md"
         else
             echo "" >> "${SOUL_FILE}"
-            echo "<!-- Memory OS additions — do not duplicate -->" >> "${SOUL_FILE}"
             cat "${PROTOCOL_FILE}" >> "${SOUL_FILE}"
             ok "Mandatory Pre-Action Protocol appended to SOUL.md"
         fi
