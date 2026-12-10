@@ -57,24 +57,53 @@ _NAMESPACE = uuid.UUID("6f6a1f7e-3c55-4a0e-9d55-6d656d6f7279")
 
 # Common secret formats. Conversations are indexed verbatim otherwise, and a
 # pasted key must not become searchable context for every later prompt.
+#
+# A variable or URL parameter whose name says it holds a secret. Names match as
+# whole words (my_api_key, API-KEY, senha, X-Amz-Signature), so "monkey" and
+# "keystone" do not qualify.
+_SECRET_NAME = (
+    r"(?:[A-Za-z0-9]+[_\-])*"
+    r"(?:api[_\-]?key|token|secret|password|passwd|pwd|senha|chave|key|signature)[0-9]*"
+    r"(?:[_\-][A-Za-z0-9]+)*"
+)
+# A PEM body line: base64, an encryption header, or blank. Anything else (prose)
+# ends the block, so a BEGIN without its END cannot swallow the rest of the
+# conversation the way a ".*?" with re.S did.
+_PEM_LINE = r"(?:[A-Za-z0-9+/=]{4,}|Proc-Type:[^\r\n]*|DEK-Info:[^\r\n]*|)"
+_PEM = (
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"(?:(?:\r?\n" + _PEM_LINE + r"){0,200}?\r?\n-----END [A-Z ]*PRIVATE KEY-----"
+    r"|(?:\r?\n" + _PEM_LINE + r"){0,200})"
+)
+# A standalone 40-character AWS secret access key: exactly 40 base64 characters
+# with all three classes (a 40-character git SHA is lowercase hex and stays).
+_AWS_SECRET = (
+    r"(?<![A-Za-z0-9/+=])(?=[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=]))"
+    r"(?=[A-Za-z0-9/+=]*[A-Z])(?=[A-Za-z0-9/+=]*[a-z])(?=[A-Za-z0-9/+=]*[0-9])"
+    r"[A-Za-z0-9/+=]{40}"
+)
+
+# (pattern, replacement); \1 keeps the variable or parameter name.
 _SECRET_PATTERNS = [
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),
-    re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
-    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"(?i)\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\s*[=:]\s*['\"]?[^\s'\"]{8,}"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{20,}"), "[REDACTED]"),
+    (re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), "[REDACTED]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), "[REDACTED]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), "[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_=\-]{8,}\.[A-Za-z0-9_=\-]{8,}\.[A-Za-z0-9_=\-]{8,}"), "[REDACTED]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-+/=]{16,}"), "[REDACTED]"),
+    (re.compile(_PEM), "[REDACTED]"),
+    (re.compile(r"(?i)\b(" + _SECRET_NAME + r")\s*[=:]\s*(?:(['\"])(?:(?!\2).)+\2|[^\s'\"]{4,})"), r"\1=[REDACTED]"),
+    (re.compile(_AWS_SECRET), "[REDACTED]"),
 ]
 
 
 def redact(text: str) -> str:
-    for pattern in _SECRET_PATTERNS:
-        if pattern.groups:
-            text = pattern.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
-        else:
-            text = pattern.sub("[REDACTED]", text)
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
     return text
 
 
@@ -221,7 +250,7 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
         sparse = get_sparse_embedding(text)
         payload = {
             "text": text,
-            "title": ex["title"] or "(untitled session)",
+            "title": redact(ex["title"] or "") or "(untitled session)",
             "source": "session",
             "session_id": ex["session_id"],
             "user_message_id": ex["user_id"],

@@ -74,6 +74,44 @@ class ExchangeTests(unittest.TestCase):
         self.assertNotIn("a" * 30, text)
         self.assertIn("OPENROUTER_API_KEY=[REDACTED]", text)
 
+    def test_more_secret_formats_are_redacted(self):
+        cases = {
+            "senha=minhasenha123": "senha=[REDACTED]",
+            "SENHA=segredo12345": "SENHA=[REDACTED]",
+            "chave=segredo12345": "chave=[REDACTED]",
+            "apikey=abcd1234efgh": "apikey=[REDACTED]",
+            "api-key=abcd1234efgh": "api-key=[REDACTED]",
+            "APIKEY=abcd1234efgh": "APIKEY=[REDACTED]",
+            "PASSWORD='abc123'": "PASSWORD=[REDACTED]",
+            'PASSWORD="correct horse battery"': "PASSWORD=[REDACTED]",
+            "glpat-abcdefghijklmnopqrst": "[REDACTED]",
+            "npm_abcdefghijklmnopqrstuvwxyz1234567890": "[REDACTED]",
+            "sk_live_abcdefghijklmnopqrstuvwx": "[REDACTED]",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk": "[REDACTED]",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY": "[REDACTED]",
+            "https://api.exemplo.com/v1?key=ABCDEFGH12345678": "https://api.exemplo.com/v1?key=[REDACTED]",
+            "Bearer abc+def/ghi=abcdefghijklmnop": "[REDACTED]",
+        }
+        for secret, expected in cases.items():
+            self.assertEqual(si.redact(secret), expected, secret)
+
+    def test_words_that_only_look_like_secret_names_are_kept(self):
+        self.assertEqual(si.redact("monkey=banana123"), "monkey=banana123")
+        self.assertEqual(si.redact("keystone=abcd1234"), "keystone=abcd1234")
+
+    def test_pem_block_without_end_does_not_swallow_the_conversation(self):
+        text = ("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv\n"
+                "the rest of this sentence is ordinary prose, not a key\n"
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==\n"
+                "-----END OPENSSH PRIVATE KEY-----\n"
+                "e a conversa continua depois do bloco")
+        out = si.redact(text)
+        self.assertNotIn("MIIEowIBAAKCAQEAvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv", out)
+        self.assertNotIn("b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ==", out)
+        self.assertIn("the rest of this sentence is ordinary prose", out)
+        self.assertIn("e a conversa continua depois do bloco", out)
+
     def test_point_id_is_stable(self):
         self.assertEqual(si.point_id("s", 1), si.point_id("s", 1))
         self.assertNotEqual(si.point_id("s", 1), si.point_id("s", 2))
@@ -127,6 +165,19 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         again = await si.index_sessions(self.qdrant, now=NOW + 60)
         self.assertEqual(again["status"], "idle")
         self.assertEqual(self.embed.await_count, 2)
+
+    async def test_session_title_is_redacted(self):
+        make_state_db(self.db, [
+            ("s1", "user", "pergunta", NOW - 3000),
+            ("s1", "assistant", "resposta", NOW - 2990),
+        ])
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE sessions SET title = ? WHERE id = ?",
+                    ("fix OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnopqrstuv", "s1"))
+        con.commit()
+        con.close()
+        await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(self.upserted()[0].payload["title"], "fix OPENROUTER_API_KEY=[REDACTED]")
 
     async def test_open_exchange_waits_then_is_indexed(self):
         make_state_db(self.db, [
