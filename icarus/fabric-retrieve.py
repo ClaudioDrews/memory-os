@@ -10,6 +10,7 @@ Usage:
 """
 
 import hashlib
+import json
 import sqlite3
 
 import argparse
@@ -35,16 +36,74 @@ STATE_DB = Path(os.environ.get("STATE_DB_PATH", str(_HH() / "state.db")))
 
 # ── SQLite fabric index (avoids glob+parse on every retrieval) ──────────
 
+_INDEX_COLUMNS = (
+    "entry_id", "agent", "type", "title", "summary", "body", "timestamp",
+    "tags", "project", "tier", "status", "assigned_to", "refs",
+    "duplicate_of", "mtime", "file_path",
+)
+
+
+def _db_value(value):
+    """Store a frontmatter value in a TEXT column.
+
+    YAML gives lists for tags/refs (Icarus writes tags as a JSON list) and may
+    give dates or numbers for hand-written entries. sqlite3 cannot bind a
+    list, and one such entry used to abort the whole index rebuild, which sent
+    every recall to the read_recent fallback. Lists and dicts are stored as
+    JSON and decoded again by _row_value.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, dict)):
+        return json.dumps(list(value) if isinstance(value, tuple) else value)
+    return str(value)
+
+
+def _row_value(value):
+    if isinstance(value, str) and value[:1] in "[{":
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _fabric_files(fabric_dir: Path):
+    """Return [(path, rel_path, mtime)] for every fabric entry file, sorted."""
+    files = []
+    for d in (fabric_dir, fabric_dir / "cold"):
+        try:
+            for f in d.glob("*.md"):
+                try:
+                    files.append((f, str(f.relative_to(fabric_dir)), f.stat().st_mtime))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    files.sort(key=lambda item: item[1])
+    return files
+
+
 def _ensure_fabric_index(fabric_dir: Path) -> sqlite3.Connection:
     """Return a connection to state.db with a fresh fabric_index table.
 
-    Creates fabric_index + fabric_fts (FTS5) if they don't exist.
-    Rebuilds the index when any fabric .md file has an mtime newer than
-    the latest stored mtime. Uses a transaction so a partial rebuild
-    won't leave the index inconsistent.
+    The index is a cache of the fabric .md files. It is rebuilt whenever the
+    set of files or any file's mtime differs from the signature stored with
+    the last build, so an entry deleted, renamed or restored with an older
+    mtime is never served from a stale row. A table built by an older version
+    without the summary/duplicate_of columns is dropped and rebuilt. The
+    rebuild runs in a transaction so a partial rebuild never becomes visible.
     """
     conn = sqlite3.connect(str(STATE_DB))
     conn.row_factory = sqlite3.Row
+
+    existing = [row[1] for row in conn.execute("PRAGMA table_info(fabric_index)")]
+    if existing and set(existing) != set(_INDEX_COLUMNS):
+        conn.executescript("""
+            DROP TABLE IF EXISTS fabric_fts;
+            DROP TABLE IF EXISTS fabric_index;
+            DROP TABLE IF EXISTS fabric_index_meta;
+        """)
 
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS fabric_index (
@@ -52,6 +111,7 @@ def _ensure_fabric_index(fabric_dir: Path) -> sqlite3.Connection:
             agent      TEXT NOT NULL,
             type       TEXT,
             title      TEXT,
+            summary    TEXT,
             body       TEXT,
             timestamp  TEXT,
             tags       TEXT,
@@ -60,68 +120,64 @@ def _ensure_fabric_index(fabric_dir: Path) -> sqlite3.Connection:
             status     TEXT,
             assigned_to TEXT,
             refs       TEXT,
+            duplicate_of TEXT,
             mtime      REAL NOT NULL,
             file_path  TEXT NOT NULL
         );
         CREATE VIRTUAL TABLE IF NOT EXISTS fabric_fts
             USING fts5(title, body, content=fabric_index, content_rowid=rowid);
+        CREATE TABLE IF NOT EXISTS fabric_index_meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
     """)
     conn.commit()
 
-    # Check freshness
-    latest_db_mtime = conn.execute(
-        "SELECT COALESCE(MAX(mtime), 0) FROM fabric_index"
-    ).fetchone()[0]
-
-    latest_fs_mtime = 0.0
-    for d in (fabric_dir, fabric_dir / "cold"):
-        try:
-            for f in d.glob("*.md"):
-                mtime = f.stat().st_mtime
-                if mtime > latest_fs_mtime:
-                    latest_fs_mtime = mtime
-        except OSError:
-            pass
-
-    if latest_fs_mtime <= latest_db_mtime:
+    files = _fabric_files(fabric_dir)
+    signature = hashlib.sha256(
+        "\n".join(f"{rel}\t{mtime!r}" for _, rel, mtime in files).encode()
+    ).hexdigest()
+    stored = conn.execute(
+        "SELECT value FROM fabric_index_meta WHERE key = 'signature'"
+    ).fetchone()
+    if stored is not None and stored[0] == signature:
         return conn  # index is fresh
 
     # Rebuild in a transaction
     conn.execute("BEGIN")
     conn.execute("DELETE FROM fabric_index")
-    conn.execute("DELETE FROM fabric_fts")
-    for d in (fabric_dir, fabric_dir / "cold"):
+    for f, rel_path, mtime in files:
         try:
-            for f in d.glob("*.md"):
-                e = parse_entry(f)
-                if not e:
-                    continue
-                rel_path = str(f.relative_to(fabric_dir))
-                mtime = f.stat().st_mtime
-                conn.execute("""
-                    INSERT OR REPLACE INTO fabric_index
-                    (entry_id, agent, type, title, body, timestamp,
-                     tags, project, tier, status, assigned_to, refs,
-                     mtime, file_path)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """, (
-                    f"{e.get('agent','')}:{e.get('id','')}",
-                    e.get("agent", ""),
-                    e.get("type", ""),
-                    e.get("title", ""),
-                    e.get("_body", ""),
-                    e.get("timestamp", ""),
-                    e.get("tags", ""),
-                    e.get("project_id", e.get("project", "")),
-                    e.get("tier", ""),
-                    e.get("status", ""),
-                    e.get("assigned_to", ""),
-                    e.get("refs", ""),
-                    mtime,
-                    rel_path,
-                ))
+            e = parse_entry(f)
         except OSError:
-            pass
+            continue
+        if not e:
+            continue
+        conn.execute(f"""
+            INSERT OR REPLACE INTO fabric_index ({", ".join(_INDEX_COLUMNS)})
+            VALUES ({", ".join("?" for _ in _INDEX_COLUMNS)})
+        """, (
+            f"{e.get('agent','')}:{e.get('id','')}",
+            _db_value(e.get("agent", "")),
+            _db_value(e.get("type", "")),
+            _db_value(e.get("title", "")),
+            _db_value(e.get("summary", "")),
+            _db_value(e.get("_body", "")),
+            _db_value(e.get("timestamp", "")),
+            _db_value(e.get("tags", "")),
+            _db_value(e.get("project_id", e.get("project", ""))),
+            _db_value(e.get("tier", "")),
+            _db_value(e.get("status", "")),
+            _db_value(e.get("assigned_to", "")),
+            _db_value(e.get("refs", "")),
+            _db_value(e.get("duplicate_of", "")),
+            mtime,
+            rel_path,
+        ))
+    conn.execute(
+        "INSERT OR REPLACE INTO fabric_index_meta (key, value) VALUES ('signature', ?)",
+        (signature,),
+    )
     conn.commit()
 
     return conn
@@ -351,8 +407,9 @@ def retrieve(query, max_results=5, max_tokens=2000, agent=None, project=None):
     conn = _ensure_fabric_index(FABRIC_DIR)
 
     rows = conn.execute("""
-        SELECT entry_id, agent, type, title, body, timestamp, tags,
-               project, tier, status, assigned_to, refs, mtime, file_path
+        SELECT entry_id, agent, type, title, summary, body, timestamp, tags,
+               project, tier, status, assigned_to, refs, duplicate_of,
+               mtime, file_path
         FROM fabric_index
         ORDER BY mtime DESC
     """).fetchall()
@@ -364,6 +421,8 @@ def retrieve(query, max_results=5, max_tokens=2000, agent=None, project=None):
     entries = []
     for row in rows:
         e = dict(row)
+        for key in ("tags", "refs"):
+            e[key] = _row_value(e.get(key))
         e["_body"] = e.pop("body", "")
         e["_file"] = e.get("file_path", "")
         eid_parts = (e.get("entry_id") or ":").split(":", 1)

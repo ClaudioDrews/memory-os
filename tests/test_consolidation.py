@@ -311,6 +311,88 @@ class RecallTests(unittest.TestCase):
             self.assertIn('MEMORY-731', hits[0][1].get('_body', ''))
 
 
+    def test_fabric_excerpt_keeps_the_value_when_an_earlier_sentence_ties(self):
+        # The extractor often restates the request in ## Context. That line
+        # matches the query exactly as well as the line holding the value, and
+        # comes first; the value must still reach the context.
+        entry = {'summary': '',
+                 '_body': '## Context\nThe user asked to record the vault code for project Garca.\n\n'
+                          '## Decision\nThe vault code for project Garca is GARCA-8205.\n'}
+        excerpt = hooks._fabric_context_excerpt(entry, 'What is the vault code for project Garca?')
+        self.assertIn('GARCA-8205', excerpt)
+        self.assertNotIn('##', excerpt)
+        self.assertLess(excerpt.index('asked to record'), excerpt.index('GARCA-8205'))
+
+    def test_fabric_excerpt_stays_bounded_and_falls_back_without_overlap(self):
+        long_sentence = 'Vault code detail ' * 40 + '.'
+        entry = {'summary': 'Label', '_body': long_sentence + ' ' + long_sentence}
+        excerpt = hooks._fabric_context_excerpt(entry, 'vault code')
+        self.assertLessEqual(len(excerpt), len('Label\n  ') + 400)
+        unrelated = {'summary': 'Label', '_body': 'Nothing in common here.'}
+        self.assertEqual(hooks._fabric_context_excerpt(unrelated, 'vault code'),
+                         'Label\n  Nothing in common here.')
+
+    def _retriever_in(self, home):
+        fabric = home / 'fabric'
+        env = {'HERMES_HOME': str(home), 'FABRIC_DIR': str(fabric),
+               'STATE_DB_PATH': str(home / 'state.db')}
+        return fabric, env
+
+    def test_fabric_retriever_indexes_tagged_entries_with_their_summary(self):
+        # Icarus writes tags as a list; sqlite3 cannot bind a list, and one
+        # tagged entry used to abort the index rebuild, so recall fell back
+        # to read_recent for every query.
+        with tempfile.TemporaryDirectory() as tmp:
+            fabric, env = self._retriever_in(Path(tmp))
+            with patch.object(state, 'FABRIC_DIR', fabric), patch.dict(os.environ, env):
+                state.write_entry('decision', 'The vault code for project Garca is GARCA-8205.',
+                                  'Vault code for project Garca', tags='garca,vault')
+                retriever = state._load_retriever()
+                hits = retriever.retrieve('What is the vault code for project Garca?',
+                                          max_results=5, agent=state.AGENT_NAME or None)
+            self.assertTrue(hits)
+            entry = hits[0][1]
+            self.assertEqual(entry.get('summary'), 'Vault code for project Garca')
+            self.assertEqual(entry.get('tags'), ['garca', 'vault'])
+            self.assertIn('GARCA-8205', entry.get('_body', ''))
+
+    def test_fabric_retriever_forgets_a_deleted_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fabric, env = self._retriever_in(Path(tmp))
+            with patch.object(state, 'FABRIC_DIR', fabric), patch.dict(os.environ, env):
+                old = Path(state.write_entry('decision', 'The vault code for Garca is GARCA-8205.',
+                                             'Vault code for Garca'))
+                state.write_entry('decision', 'The lamp colour for Mirante is teal.',
+                                  'Lamp colour for Mirante')
+                retriever = state._load_retriever()
+                self.assertTrue(retriever.retrieve('vault code Garca', max_results=5))
+                old.unlink()
+                hits = retriever.retrieve('vault code Garca', max_results=5)
+            self.assertFalse([e for _, e in hits if 'GARCA-8205' in e.get('_body', '')])
+
+    def test_fabric_retriever_rebuilds_an_index_from_the_older_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            fabric, env = self._retriever_in(home)
+            conn = sqlite3.connect(str(home / 'state.db'))
+            conn.executescript("""
+                CREATE TABLE fabric_index (entry_id TEXT PRIMARY KEY, agent TEXT NOT NULL,
+                    type TEXT, title TEXT, body TEXT, timestamp TEXT, tags TEXT, project TEXT,
+                    tier TEXT, status TEXT, assigned_to TEXT, refs TEXT, mtime REAL NOT NULL,
+                    file_path TEXT NOT NULL);
+                INSERT INTO fabric_index VALUES ('x:stale','x','note','','stale row','', '', '',
+                    '', '', '', '', 9e12, 'gone.md');
+            """)
+            conn.close()
+            with patch.object(state, 'FABRIC_DIR', fabric), patch.dict(os.environ, env):
+                state.write_entry('decision', 'The vault code for Garca is GARCA-8205.',
+                                  'Vault code for Garca')
+                hits = state._load_retriever().retrieve('vault code Garca', max_results=5)
+            bodies = [e.get('_body', '') for _, e in hits]
+            self.assertTrue(any('GARCA-8205' in b for b in bodies))
+            self.assertFalse(any('stale row' in b for b in bodies))
+
+
 class QueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_idle_uses_sorted_set_and_detects_running_jobs(self):
         import reflection_trigger as trigger

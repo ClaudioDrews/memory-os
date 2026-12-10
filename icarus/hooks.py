@@ -667,19 +667,42 @@ def _fabric_text(e):
     return f"{summary} {body}".strip()
 
 
+_EXCERPT_SENTENCES = 2
+_EXCERPT_SENTENCE_CHARS = 200
+_EXCERPT_CHARS = 400
+
+
 def _fabric_context_excerpt(entry, query=""):
-    """Render a bounded Fabric memory with both its label and useful evidence."""
+    """Render a bounded Fabric memory with both its label and useful evidence.
+
+    The body excerpt is the two sentences that share the most tokens with the
+    query, kept in the body's order. A single best sentence lost the value
+    whenever an earlier sentence tied with it: a ``## Context`` line that
+    restates the request matches the query as well as the line that holds the
+    answer, and the first of the two used to win. Markdown headings are not
+    candidates.
+    """
     summary = _sanitize_context_text(entry.get("summary", ""), max_len=160)
     body = entry.get("_body") or entry.get("body") or ""
     body = _sanitize_context_text(body, max_len=6000)
     query_tokens = _tokenize(query)
     if body and query_tokens:
-        sentences = [part.strip() for part in re.split(r"(?<=[.!?])\s+|\n+", body) if part.strip()]
-        if sentences:
-            best = max(sentences, key=lambda part: len(query_tokens & _tokenize(part)))
-            if query_tokens & _tokenize(best):
-                body = best
-    body = body[:400]
+        sentences = [
+            part.strip()
+            for part in re.split(r"(?<=[.!?])\s+|\n+", body)
+            if part.strip() and not part.strip().startswith("#")
+        ]
+        ranked = sorted(
+            (
+                (len(query_tokens & _tokenize(part)), index)
+                for index, part in enumerate(sentences)
+            ),
+            key=lambda item: (-item[0], item[1]),
+        )
+        chosen = sorted(index for overlap, index in ranked[:_EXCERPT_SENTENCES] if overlap)
+        if chosen:
+            body = " ".join(sentences[i][:_EXCERPT_SENTENCE_CHARS] for i in chosen)
+    body = body[:_EXCERPT_CHARS]
     if summary and body:
         return f"{summary}\n  {body}"
     return summary or body
