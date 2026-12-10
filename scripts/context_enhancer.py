@@ -613,6 +613,46 @@ def _points_to_results(data, score_threshold, apply_threshold, top_k, fallback_l
     return results
 
 
+def _dense_gate(results: List[Dict], dense_vector: List[float], threshold: float) -> List[Dict]:
+    """Keep hybrid results whose dense cosine to the query reaches `threshold`.
+
+    RRF fusion returns the top of both lists whatever their scores, so an
+    unrelated question still got wiki chunks. One query restricted to the
+    returned ids gives their cosine. If that check fails, results pass
+    unchanged (fail-open, as the rest of retrieval).
+    """
+    ids = [r["id"] for r in results if r.get("id") not in (None, "unknown")]
+    if not ids:
+        return results
+    try:
+        resp = requests.post(
+            f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
+            headers={"Content-Type": "application/json",
+                     **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
+            json={
+                "query": dense_vector,
+                "using": "dense",
+                "filter": {"must": [{"has_id": ids}]},
+                "limit": len(ids),
+                "with_payload": False,
+            },
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        raw = resp.json().get("result", {})
+        points = raw if isinstance(raw, list) else raw.get("points", [])
+        cosine = {str(p.get("id")): p.get("score", 0) for p in points}
+    except Exception as e:
+        print(f"[CE-WARNING] dense relevance check failed: {e}", file=sys.stderr)
+        return results
+    kept = []
+    for r in results:
+        score = cosine.get(str(r.get("id")))
+        if score is not None and score >= threshold:
+            kept.append({**r, "rrf_score": r.get("score"), "score": score})
+    return kept
+
+
 def search_with_fallback(
     dense_vector: Optional[List[float]] = None,
     sparse_vector: Optional[Tuple[List[int], List[float]]] = None,
@@ -674,7 +714,8 @@ def search_with_fallback(
         resp.raise_for_status()
         qdrant_latency_ms = (time.perf_counter() - t_q0) * 1000
         data = resp.json()
-        # Hybrid uses RRF ranks; cosine threshold only applies to dense-only.
+        # Hybrid ranks by RRF, whose scores say nothing about relevance; the
+        # dense cosine gates hybrid results below, as it gates dense-only ones.
         results = _points_to_results(
             data,
             score_threshold=score_threshold,
@@ -682,6 +723,8 @@ def search_with_fallback(
             top_k=top_k,
             fallback_level=fallback_level,
         )
+        if sparse_vector is not None and results:
+            results = _dense_gate(results, dense_vector, score_threshold)
 
         if not results and sparse_vector is not None and dense_vector is not None:
             t_q2 = time.perf_counter()
@@ -708,9 +751,11 @@ def search_with_fallback(
             )
             fallback_level = "dense-only"
 
-        if results:
-            fallback_latency_ms = (time.perf_counter() - t0) * 1000
-            return results, fallback_level, qdrant_latency_ms, fallback_latency_ms
+        # Qdrant answered. No result above the threshold means nothing in the
+        # wiki is relevant: the lexical levels are for when Qdrant fails, not
+        # a way to find something for an unrelated question.
+        fallback_latency_ms = (time.perf_counter() - t0) * 1000
+        return results, fallback_level, qdrant_latency_ms, fallback_latency_ms
     except requests.exceptions.ConnectionError:
         print("[CE-FALLBACK] Qdrant unavailable (ConnectionError), falling back to lexical search.", file=sys.stderr)
     except requests.exceptions.Timeout:
