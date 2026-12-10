@@ -10,6 +10,7 @@ import json
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from collections import Counter
 
@@ -37,13 +38,35 @@ EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "qwen/qwen3-embedding-8b")
 EMBEDDING_DIMS = int(os.environ.get("EMBEDDING_DIMS", "4096"))
 # Same backend settings as the worker (docker/worker/services/embedding.py).
 EMBEDDING_API_BASE = os.environ.get("EMBEDDING_API_BASE", "https://openrouter.ai/api/v1").rstrip("/")
-EMBEDDING_API_KEY = os.environ.get("EMBEDDING_API_KEY") or OPENROUTER_KEY
+EMBEDDING_API_KEY = os.environ.get("EMBEDDING_API_KEY", "").strip()
 MAX_TEXT_LEN = 8000      # truncate text for embedding (model context limit)
 BATCH_SIZE = 8           # parallel embedding requests
 RATE_LIMIT_SLEEP = 0.5   # seconds between batches
 
-if not EMBEDDING_API_KEY:
-    print("❌ EMBEDDING_API_KEY / OPENROUTER_API_KEY não encontrada no ambiente")
+
+
+def _uses_openrouter() -> bool:
+    return urlsplit(EMBEDDING_API_BASE).hostname == "openrouter.ai"
+
+
+def _embedding_headers() -> dict:
+    """Same rule as the worker (docker/worker/services/embedding.py).
+
+    OpenRouter needs OPENROUTER_API_KEY. Any other OpenAI-compatible endpoint
+    gets EMBEDDING_API_KEY when one is set, and no Authorization header at
+    all otherwise, so a local Ollama needs no key.
+    """
+    headers = {"Content-Type": "application/json"}
+    if _uses_openrouter():
+        headers["Authorization"] = f"Bearer {OPENROUTER_KEY}"
+    elif EMBEDDING_API_KEY:
+        headers["Authorization"] = f"Bearer {EMBEDDING_API_KEY}"
+    return headers
+
+
+if _uses_openrouter() and not OPENROUTER_KEY:
+    print("❌ OPENROUTER_API_KEY não encontrada no ambiente "
+          "(ou aponte EMBEDDING_API_BASE para um endpoint local)")
     sys.exit(1)
 
 print(f"📁 Wiki root: {WIKI_ROOT}")
@@ -101,7 +124,7 @@ def get_sparse_vector(text: str) -> dict | None:
 
 
 async def get_embedding(session: aiohttp.ClientSession, text: str) -> list[float] | None:
-    """Gera embedding denso via OpenRouter."""
+    """Gera embedding denso via EMBEDDING_API_BASE (padrão: OpenRouter)."""
     payload = {
         "model": EMBEDDING_MODEL,
         "input": text[:MAX_TEXT_LEN],
@@ -110,10 +133,7 @@ async def get_embedding(session: aiohttp.ClientSession, text: str) -> list[float
     try:
         async with session.post(
             f"{EMBEDDING_API_BASE}/embeddings",
-            headers={
-                "Authorization": f"Bearer {EMBEDDING_API_KEY}",
-                "Content-Type": "application/json",
-            },
+            headers=_embedding_headers(),
             json=payload,
             timeout=aiohttp.ClientTimeout(total=30),
         ) as resp:
