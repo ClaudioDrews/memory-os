@@ -327,6 +327,32 @@ def on_session_start(session_id="", platform="", **kwargs):
     return {"context": context} if context else None
 
 
+def _creative_context():
+    """The agent's open questions and learnings (the content of CREATIVE.md).
+
+    Hermes loads MEMORY.md and USER.md into the system prompt but never
+    CREATIVE.md, and it ignores what on_session_start returns, so this state
+    reaches the model here, on the first turn of each session. Hermes also
+    freezes MEMORY.md at session start, so the timing is the same.
+    """
+    try:
+        creative = state.load_creative()
+    except Exception:
+        return ""
+    lines = []
+    questions = [q for q in creative.get("questions", []) if q][-5:]
+    learnings = [ln for ln in creative.get("learnings", []) if ln][-5:]
+    if questions:
+        lines.append("  open questions:")
+        lines += [f"  - {_sanitize_context_text(str(q), max_len=200)}" for q in questions]
+    if learnings:
+        lines.append("  learnings:")
+        lines += [f"  - {_sanitize_context_text(str(ln), max_len=200)}" for ln in learnings]
+    if not lines:
+        return ""
+    return "[creative] your creative state (CREATIVE.md):\n" + "\n".join(lines)
+
+
 # ── Qdrant context injection ──────────────────────────────
 
 _SOCIAL_CLOSERS = frozenset({
@@ -907,6 +933,7 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
     _last_query_tokens = tokens
 
     is_social = _is_social_close(user_message)
+    creative_block = _creative_context() if is_first_turn else ""
 
     agent = state.AGENT_NAME or "agent"
     results = state.recall(user_message, max_results=5, agent=agent)
@@ -953,7 +980,7 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
 
     # ── Bail if nothing from any source ──
     if (not results and not qdrant_results and not session_results
-            and not fact_results and not memory_warning):
+            and not fact_results and not memory_warning and not creative_block):
         return None
 
     # ── Non-bijunctive collapse ──
@@ -973,6 +1000,9 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
     # answer while the remaining Fabric/FTS/lexical layers stay fail-open.
     if memory_warning:
         parts.append(_memory_warning_context(memory_warning))
+
+    if creative_block:
+        parts.append(creative_block)
 
     # Fabric context (dedup against previously injected entry ids)
     if results:
