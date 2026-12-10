@@ -396,7 +396,8 @@ def _semantic_recall(query, top_k=2, threshold=0.72, session_id=None, session_to
     One query embedding serves both: the knowledge base (hybrid, with the
     4-level fallback) and the conversation collection the worker fills from
     state.db (dense, gated by SESSION_SCORE_THRESHOLD, current session
-    excluded). Returns ``(wiki_results, error_code, session_results)``.
+    excluded, sessions deleted, hidden or archived since the last index run
+    dropped). Returns ``(wiki_results, error_code, session_results)``.
     """
     session_hits = []
     old_api_key = os.environ.get("OPENROUTER_API_KEY")
@@ -431,6 +432,11 @@ def _semantic_recall(query, top_k=2, threshold=0.72, session_id=None, session_to
                     embedding.vector, exclude_session_id=session_id or "",
                     top_k=session_top_k,
                 )
+                # The index lags state.db by up to one run: drop what the
+                # user has deleted, hidden or archived since.
+                in_view = _visible_session_ids({h.get("session_id") for h in session_hits})
+                if in_view is not None:
+                    session_hits = [h for h in session_hits if h.get("session_id") in in_view]
             except Exception:
                 logger.warning("icarus: semantic session search failed", exc_info=True)
         return results, error, session_hits
@@ -488,6 +494,63 @@ def _resolve_state_db():
     return None
 
 
+def _session_visibility_sql(cur):
+    """WHERE conditions (on alias s) that keep the sessions still in view.
+
+    A session deleted from state.db, hidden, or archived on purpose (user, CLI
+    or API) is not recalled. The idle sweep's own archive (the auto_archived
+    column) is housekeeping the next resume undoes, so those sessions stay.
+    No condition when the columns are unknown.
+    """
+    import sqlite3
+    try:
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(sessions)")}
+    except sqlite3.Error:
+        return []
+    if "id" not in cols:
+        return []
+    out = ["s.id IS NOT NULL"]
+    if "hidden" in cols:
+        out.append("COALESCE(s.hidden, 0) = 0")
+    if "archived" in cols:
+        if "auto_archived" in cols:
+            out.append("(COALESCE(s.archived, 0) = 0 OR COALESCE(s.auto_archived, 0) = 1)")
+        else:
+            out.append("COALESCE(s.archived, 0) = 0")
+    return out
+
+
+def _visible_session_ids(session_ids):
+    """The ids among session_ids that are still in view in state.db.
+
+    The conversation index is refreshed every few minutes, so a session
+    deleted, hidden or archived in Hermes can still be in it for a while.
+    Returns None when state.db cannot be read: the caller then keeps every hit.
+    """
+    import sqlite3
+    ids = [s for s in session_ids if s]
+    if not ids:
+        return set()
+    db = _resolve_state_db()
+    if not db:
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            cur = con.cursor()
+            conditions = " AND ".join(_session_visibility_sql(cur))
+            marks = ",".join("?" * len(ids))
+            rows = cur.execute(
+                f"SELECT s.id FROM sessions s WHERE s.id IN ({marks}) AND {conditions}", ids
+            ).fetchall()
+        finally:
+            con.close()
+    except Exception as e:
+        logger.warning("icarus: session visibility check failed — %s", e)
+        return None
+    return {row[0] for row in rows}
+
+
 def _merge_session_results(semantic, keyword, limit=3):
     """Semantic conversation hits first, then keyword (FTS5) hits from other
     sessions, at most ``limit`` and one per session."""
@@ -534,11 +597,12 @@ def _search_sessions(query, current_session_id="", top_k=2):
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
         cur = con.cursor()
+        in_view = "".join(f" AND {c}" for c in _session_visibility_sql(cur))
         # NOTE: snippet() cannot be combined with GROUP BY in the same SELECT
         # (FTS5 raises "unable to use function snippet in the requested
         # context"). Fetch top-ranked rows and dedup by session in Python.
         rows = cur.execute(
-            """
+            f"""
             SELECT m.session_id AS session_id,
                    s.title       AS title,
                    s.started_at  AS started_at,
@@ -549,6 +613,7 @@ def _search_sessions(query, current_session_id="", top_k=2):
             WHERE messages_fts MATCH ?
               AND m.session_id != ?
               AND m.role IN ('user','assistant')
+              {in_view}
             ORDER BY rank
             LIMIT 20
             """,

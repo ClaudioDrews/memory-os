@@ -50,6 +50,15 @@ def add_rows(path, rows):
     con.close()
 
 
+def add_session_flags(path):
+    """Hermes' session flags: archived, auto_archived (the idle sweep), hidden."""
+    con = sqlite3.connect(path)
+    for column in ("archived", "auto_archived", "hidden"):
+        con.execute(f"ALTER TABLE sessions ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
+    con.commit()
+    con.close()
+
+
 class ExchangeTests(unittest.TestCase):
     def test_user_message_and_replies_form_one_exchange(self):
         rows = [
@@ -124,6 +133,7 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         self.db = str(root / "state.db")
         self.state_file = str(root / "memory-os-session-index.json")
         self.qdrant = AsyncMock()
+        self.qdrant.scroll.return_value = ([], None)  # an empty collection
         self.embed = AsyncMock(return_value=[0.1, 0.2])
         self.patches = [
             patch.object(si, "STATE_DB_PATH", self.db),
@@ -311,6 +321,101 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(texts), [1, 4, 7])
         self.assertIn("b1", texts[4])
 
+    async def test_hidden_and_archived_sessions_are_not_indexed(self):
+        make_state_db(self.db, [
+            ("s1", "user", "pergunta visível", NOW - 3000),
+            ("s1", "assistant", "resposta visível", NOW - 2990),
+            ("s2", "user", "pergunta arquivada", NOW - 3000),
+            ("s2", "assistant", "resposta arquivada", NOW - 2990),
+            ("s3", "user", "pergunta oculta", NOW - 3000),
+            ("s3", "assistant", "resposta oculta", NOW - 2990),
+            ("s4", "user", "pergunta varrida", NOW - 3000),
+            ("s4", "assistant", "resposta varrida", NOW - 2990),
+        ])
+        add_session_flags(self.db)
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE sessions SET archived = 1 WHERE id = 's2'")
+        con.execute("UPDATE sessions SET hidden = 1 WHERE id = 's3'")
+        con.execute("UPDATE sessions SET archived = 1, auto_archived = 1 WHERE id = 's4'")
+        con.commit()
+        con.close()
+        result = await si.index_sessions(self.qdrant, now=NOW)
+        # s4 was archived by the idle sweep, which the next resume undoes.
+        self.assertEqual(result["indexed"], 2)
+        self.assertEqual({p.payload["session_id"] for p in self.upserted()}, {"s1", "s4"})
+
+    async def test_points_of_sessions_out_of_view_are_pruned(self):
+        make_state_db(self.db, [
+            ("kept", "user", "pergunta mantida", NOW - 3000),
+            ("kept", "assistant", "resposta mantida", NOW - 2990),
+            ("gone", "user", "pergunta apagada", NOW - 3000),
+            ("gone", "assistant", "resposta apagada", NOW - 2990),
+            ("archived", "user", "pergunta arquivada", NOW - 3000),
+            ("archived", "assistant", "resposta arquivada", NOW - 2990),
+            ("hidden", "user", "pergunta oculta", NOW - 3000),
+            ("hidden", "assistant", "resposta oculta", NOW - 2990),
+        ])
+        add_session_flags(self.db)
+        await si.index_sessions(self.qdrant, now=NOW)
+        points = {p.payload["session_id"]: p for p in self.upserted()}
+        self.assertEqual(set(points), {"kept", "gone", "archived", "hidden"})
+        con = sqlite3.connect(self.db)
+        con.execute("DELETE FROM messages WHERE session_id = 'gone'")
+        con.execute("DELETE FROM sessions WHERE id = 'gone'")
+        con.execute("UPDATE sessions SET archived = 1 WHERE id = 'archived'")
+        con.execute("UPDATE sessions SET hidden = 1 WHERE id = 'hidden'")
+        con.commit()
+        con.close()
+        self.qdrant.scroll.return_value = ([Mock(id=p.id, payload=p.payload) for p in points.values()], None)
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["status"], "idle")
+        self.assertEqual(result["pruned"], 3)
+        deleted = self.qdrant.delete.await_args.kwargs["points_selector"]
+        self.assertEqual(set(deleted), {points[s].id for s in ("gone", "archived", "hidden")})
+        self.qdrant.set_payload.assert_not_called()
+
+    async def test_compacted_question_keeps_its_point_a_rewound_one_loses_it(self):
+        make_state_db(self.db, [
+            ("compacted", "user", "pergunta compactada", NOW - 3000),
+            ("compacted", "assistant", "resposta compactada", NOW - 2990),
+            ("rewound", "user", "pergunta rebobinada", NOW - 3000),
+            ("rewound", "assistant", "resposta rebobinada", NOW - 2990),
+        ])
+        con = sqlite3.connect(self.db)
+        con.execute("ALTER TABLE messages ADD COLUMN compacted INTEGER NOT NULL DEFAULT 0")
+        con.commit()
+        con.close()
+        await si.index_sessions(self.qdrant, now=NOW)
+        points = {p.payload["session_id"]: p for p in self.upserted()}
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE messages SET active = 0, compacted = 1 WHERE session_id = 'compacted'")
+        con.execute("UPDATE messages SET active = 0 WHERE session_id = 'rewound'")
+        con.commit()
+        con.close()
+        self.qdrant.scroll.return_value = ([Mock(id=p.id, payload=p.payload) for p in points.values()], None)
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["pruned"], 1)
+        self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"], [points["rewound"].id])
+
+    async def test_changed_title_is_rewritten_redacted(self):
+        make_state_db(self.db, [
+            ("s1", "user", "pergunta", NOW - 3000),
+            ("s1", "assistant", "resposta", NOW - 2990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        point = self.upserted()[0]
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE sessions SET title = ? WHERE id = 's1'",
+                    ("segredo OPENROUTER_API_KEY=sk-or-v1-abcdefghijklmnopqrstuv",))
+        con.commit()
+        con.close()
+        self.qdrant.scroll.return_value = ([Mock(id=point.id, payload=point.payload)], None)
+        await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.qdrant.delete.assert_not_called()
+        self.assertEqual(self.qdrant.set_payload.await_args.kwargs["payload"],
+                         {"title": "segredo OPENROUTER_API_KEY=[REDACTED]"})
+        self.assertEqual(self.qdrant.set_payload.await_args.kwargs["points"], [point.id])
+
 
 class RecallTests(unittest.TestCase):
     def test_semantic_hits_come_first_one_per_session(self):
@@ -366,6 +471,55 @@ class RecallTests(unittest.TestCase):
         with patch.object(ce.requests, "post", return_value=Mock(status_code=404)):
             self.assertEqual(ce.search_sessions_semantic([0.1]), [])
         self.assertEqual(ce.search_sessions_semantic(None), [])
+
+    def test_semantic_hits_of_sessions_out_of_view_are_dropped(self):
+        # The index is refreshed every ten minutes; a session deleted, hidden
+        # or archived in Hermes meanwhile must not be recalled.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, archived INTEGER NOT NULL DEFAULT 0, "
+                        "auto_archived INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0)")
+            con.executemany("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                            [("kept", 0, 0, 0), ("archived", 1, 0, 0), ("hidden", 0, 0, 1), ("swept", 1, 1, 0)])
+            con.commit()
+            con.close()
+            enhancer = Mock()
+            enhancer.embed_query_with_status.return_value = Mock(vector=[0.1], error=None)
+            enhancer.search_with_fallback.return_value = ([], "hybrid", 1, 1)
+            enhancer.search_sessions_semantic.return_value = [
+                {"session_id": sid, "text": sid}
+                for sid in ("kept", "archived", "hidden", "swept", "deleted")]
+            with patch.object(hooks, "_resolve_state_db", return_value=db), \
+                 patch.object(hooks, "_load_context_enhancer", return_value=enhancer):
+                _wiki, error, sessions = hooks._semantic_recall("pergunta", session_id="now")
+        self.assertIsNone(error)
+        self.assertEqual([h["session_id"] for h in sessions], ["kept", "swept"])
+
+    def test_keyword_search_skips_sessions_out_of_view(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "state.db"
+            con = sqlite3.connect(db)
+            con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, started_at REAL, "
+                        "archived INTEGER NOT NULL DEFAULT 0, auto_archived INTEGER NOT NULL DEFAULT 0, "
+                        "hidden INTEGER NOT NULL DEFAULT 0)")
+            con.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
+            con.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(content)")
+            con.executemany("INSERT INTO sessions (id, title, started_at) VALUES (?, ?, ?)",
+                            [("kept", "Mantida", 1.0), ("archived", "Arquivada", 2.0),
+                             ("hidden", "Oculta", 3.0), ("swept", "Varrida", 4.0)])
+            con.execute("UPDATE sessions SET archived = 1 WHERE id = 'archived'")
+            con.execute("UPDATE sessions SET hidden = 1 WHERE id = 'hidden'")
+            con.execute("UPDATE sessions SET archived = 1, auto_archived = 1 WHERE id = 'swept'")
+            for i, sid in enumerate(("kept", "archived", "hidden", "swept"), start=1):
+                con.execute("INSERT INTO messages VALUES (?, ?, 'user', ?)", (i, sid, f"backup do servidor {sid}"))
+                con.execute("INSERT INTO messages_fts (rowid, content) VALUES (?, ?)",
+                            (i, f"backup do servidor {sid}"))
+            con.commit()
+            con.close()
+            with patch.object(hooks, "_resolve_state_db", return_value=db):
+                hits = hooks._search_sessions("backup do servidor", "current", top_k=5)
+        self.assertEqual(sorted(h["session_id"] for h in hits), ["kept", "swept"])
 
 
 if __name__ == "__main__":

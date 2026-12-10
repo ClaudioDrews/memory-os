@@ -23,6 +23,8 @@ searches that collection at recall time.
   indexed above it, so an unchanged exchange is never embedded twice.
 - Tool messages, tool-call-only assistant turns and inactive (compacted or
   deleted) rows are skipped.
+- Points of a conversation that left state.db (deleted, rewound, hidden or
+  archived on purpose) are deleted from the collection on the next run.
 """
 import hashlib
 import json
@@ -59,6 +61,8 @@ MAX_EXCHANGES_PER_RUN = int(os.environ.get("SESSION_INDEX_MAX_PER_RUN", "200"))
 # this long for it before giving the exchange up.
 ORPHAN_TTL_SECONDS = int(os.environ.get("SESSION_INDEX_ORPHAN_TTL_SECONDS", "604800"))
 READ_BATCH = 2000
+PRUNE_PAGE = 500
+_PRUNE_CHUNK = 400  # ids per IN (...) clause, under SQLite's variable limit
 USER_CHARS = 1500
 ASSISTANT_CHARS = 2500
 
@@ -144,8 +148,33 @@ def _columns(con: sqlite3.Connection, table: str) -> set:
     return {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
 
 
+def _session_join(session_cols: set) -> tuple[str, list[str]]:
+    """JOIN clause and WHERE conditions that keep the sessions still in view.
+
+    A session deleted from state.db, hidden, or archived on purpose (user, CLI
+    or API) must not be indexed. The idle sweep's own archive (the
+    auto_archived column) is housekeeping the next resume undoes, so those
+    sessions stay. A schema without the sessions table, or without these
+    columns, is read as before.
+    """
+    if "id" not in session_cols:
+        return "", []
+    conditions = []
+    if "hidden" in session_cols:
+        conditions.append("COALESCE(s.hidden, 0) = 0")
+    if "archived" in session_cols:
+        if "auto_archived" in session_cols:
+            conditions.append("(COALESCE(s.archived, 0) = 0 OR COALESCE(s.auto_archived, 0) = 1)")
+        else:
+            conditions.append("COALESCE(s.archived, 0) = 0")
+    return "JOIN sessions s ON s.id = m.session_id", conditions
+
+
 def read_messages(db_path: str, after_id: int, limit: int = READ_BATCH) -> list[dict]:
-    """User and assistant rows with text, after `after_id`, oldest first."""
+    """User and assistant rows with text, after `after_id`, oldest first.
+
+    Only rows of a session still in view are returned (see _session_join).
+    """
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
@@ -157,12 +186,13 @@ def read_messages(db_path: str, after_id: int, limit: int = READ_BATCH) -> list[
         if "active" in cols:
             where.append("COALESCE(m.active, 1) = 1")
         session_cols = _columns(con, "sessions")
-        title = "s.title" if "title" in session_cols else "NULL"
+        join, visible = _session_join(session_cols)
+        title = "s.title" if join and "title" in session_cols else "NULL"
         rows = con.execute(
             f"""
             SELECT m.id, m.session_id, m.role, m.content, m.timestamp, {title} AS title
-            FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
-            WHERE {' AND '.join(where)}
+            FROM messages m {join}
+            WHERE {' AND '.join(where + visible)}
             ORDER BY m.id
             LIMIT ?
             """,
@@ -187,8 +217,9 @@ def sessions_continuing_after(db_path: str, last_id: int) -> set[str]:
         where = ["m.id > ?", "m.role IN ('user', 'assistant')"]
         if "active" in cols:
             where.append("COALESCE(m.active, 1) = 1")
+        join, visible = _session_join(_columns(con, "sessions"))
         rows = con.execute(
-            f"SELECT DISTINCT m.session_id FROM messages m WHERE {' AND '.join(where)}",
+            f"SELECT DISTINCT m.session_id FROM messages m {join} WHERE {' AND '.join(where + visible)}",
             (last_id,),
         ).fetchall()
         return {row[0] for row in rows}
@@ -246,6 +277,89 @@ def exchange_text(exchange: dict) -> str:
     return f"User: {user}\nAssistant: {reply}"
 
 
+async def _prune_page(qdrant: AsyncQdrantClient, con: sqlite3.Connection, points: list,
+                   join: str, conditions: str, title: str) -> int:
+    """Delete the stale points of one scroll page; rewrite titles that changed."""
+    wanted = []
+    for record in points:
+        payload = record.payload or {}
+        user_id, session_id = payload.get("user_message_id"), payload.get("session_id")
+        if isinstance(user_id, int) and isinstance(session_id, str):
+            wanted.append((record.id, user_id, session_id, payload.get("title")))
+    current: dict[int, sqlite3.Row] = {}
+    for start in range(0, len(wanted), _PRUNE_CHUNK):
+        chunk = [w[1] for w in wanted[start:start + _PRUNE_CHUNK]]
+        marks = ",".join("?" * len(chunk))
+        for row in con.execute(
+            f"""SELECT m.id, m.session_id, {title} AS title FROM messages m {join}
+                WHERE m.id IN ({marks}) AND {conditions}""",
+            chunk,
+        ):
+            current[row["id"]] = row
+    stale = []
+    for key, user_id, session_id, stored_title in wanted:
+        row = current.get(user_id)
+        if row is None or row["session_id"] != session_id:
+            stale.append(key)
+            continue
+        fresh = redact(row["title"] or "") or "(untitled session)"
+        if stored_title != fresh:
+            await qdrant.set_payload(
+                collection_name=SESSION_COLLECTION, payload={"title": fresh}, points=[key], wait=True
+            )
+    if stale:
+        await qdrant.delete(collection_name=SESSION_COLLECTION, points_selector=stale, wait=True)
+    return len(stale)
+
+
+async def prune_stale_points(qdrant: AsyncQdrantClient, db_path: str) -> int:
+    """Delete points whose question or session is no longer in view.
+
+    The collection only ever grew, so a conversation deleted, rewound, hidden
+    or archived in Hermes stayed searchable for ever. Each run walks the
+    collection and deletes every point whose question row is gone or rewound
+    (neither active nor compaction-archived, the rule Hermes' own search
+    uses) or whose session is gone or out of view (see _session_join). A
+    title that changed in state.db is rewritten, redacted. Returns the number
+    of points deleted.
+    """
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        cols = _columns(con, "messages")
+        session_cols = _columns(con, "sessions")
+        join, visible = _session_join(session_cols)
+        if not {"id", "session_id", "role"} <= cols or not join:
+            # Without the sessions table there is nothing to check a point
+            # against; deleting on a guess would be worse than keeping it.
+            logger.warning("Session index: unexpected schema, not pruning")
+            return 0
+        row_visible = ""
+        if "active" in cols:
+            row_visible = "COALESCE(m.active, 1) = 1"
+            if "compacted" in cols:
+                row_visible = f"({row_visible} OR COALESCE(m.compacted, 0) = 1)"
+        conditions = " AND ".join(filter(None, ["m.role = 'user'", row_visible] + visible))
+        title = "s.title" if "title" in session_cols else "NULL"
+        deleted = 0
+        offset = None
+        while True:
+            points, offset = await qdrant.scroll(
+                collection_name=SESSION_COLLECTION,
+                limit=PRUNE_PAGE,
+                offset=offset,
+                with_payload=["session_id", "user_message_id", "title"],
+                with_vectors=False,
+            )
+            if points:
+                deleted += await _prune_page(qdrant, con, points, join, conditions, title)
+            if offset is None:
+                break
+        return deleted
+    finally:
+        con.close()
+
+
 async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) -> dict:
     """ARQ job body: index closed exchanges that are new or changed."""
     if not SESSION_INDEX_ENABLED:
@@ -255,11 +369,12 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
 
     now = time.time() if now is None else now
     state = _load_state(SESSION_INDEX_STATE)
+    await ensure_collection(qdrant, SESSION_COLLECTION)
+    pruned = await prune_stale_points(qdrant, STATE_DB_PATH)
     rows = read_messages(STATE_DB_PATH, state["checkpoint"], READ_BATCH)
     if not rows:
-        return {"status": "idle", "indexed": 0}
+        return {"status": "idle", "indexed": 0, "pruned": pruned}
 
-    await ensure_collection(qdrant, SESSION_COLLECTION)
     exchanges = build_exchanges(rows, now)
     if len(rows) >= READ_BATCH:
         # The batch ends at rows[-1]["id"]. Every session that still has rows
@@ -328,5 +443,7 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
     keep = {point_id(ex["session_id"], ex["user_id"]) for ex in exchanges if ex["user_id"] > new_checkpoint}
     state = {"checkpoint": new_checkpoint, "open": {k: v for k, v in open_hashes.items() if k in keep}}
     _save_state(SESSION_INDEX_STATE, state)
-    logger.info(f"Session index: {indexed} indexed, {skipped} unchanged, checkpoint {new_checkpoint}")
-    return {"status": "ok", "indexed": indexed, "unchanged": skipped, "checkpoint": new_checkpoint}
+    logger.info(
+        f"Session index: {indexed} indexed, {skipped} unchanged, {pruned} pruned, checkpoint {new_checkpoint}"
+    )
+    return {"status": "ok", "indexed": indexed, "unchanged": skipped, "pruned": pruned, "checkpoint": new_checkpoint}
