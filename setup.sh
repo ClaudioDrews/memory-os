@@ -239,67 +239,151 @@ elif command -v uv >/dev/null 2>&1; then
     UV_BIN="$(command -v uv)"
 fi
 
+# What each interpreter has to import after the install. The system python3
+# runs the scheduled scripts and needs every distribution in requirements.txt;
+# the Hermes runtime runs the Icarus plugin and scripts/context_enhancer.py
+# (whose sparse subprocess runs sys.executable) and needs requests and
+# fastembed - without fastembed retrieval degrades to lexical fallback and
+# hybrid (BM25) search never runs.
+SYSTEM_MODULES="requests aiohttp arq redis dotenv yaml qdrant_client httpx fastembed"
+HERMES_MODULES="requests fastembed"
+
+MISSING_MODULE=""
+# How the import check runs. Hermes starts its runtime with -I (isolated: no
+# PYTHON* variables, no user site), so a route that only fills the user site -
+# pip --user - passes a plain import check and still fails in the gateway.
+# The scheduled scripts run as plain python3 from cron, without -I.
+IMPORT_FLAGS=""
+modules_import() {  # <interpreter> <module>... - leaves the first failure in MISSING_MODULE
+    local py="$1" module
+    shift
+    for module in "$@"; do
+        # shellcheck disable=SC2086  # IMPORT_FLAGS is empty or a single flag
+        if ! "${py}" ${IMPORT_FLAGS} -c "import ${module}" >/dev/null 2>&1; then
+            MISSING_MODULE="${module}"
+            return 1
+        fi
+    done
+    MISSING_MODULE=""
+    return 0
+}
+
+attempt_install() {  # <py> <label> <modules> <route> <command...>
+    local py="$1" label="$2" modules="$3" route="$4" output status=0
+    shift 4
+    output="$("$@" 2>&1)" || status=$?
+    if [ "${status}" -ne 0 ]; then
+        if [ -n "${output}" ]; then printf '%s\n' "${output}" | tail -2; fi
+        return 1
+    fi
+    # A zero exit status says nothing about whether the interpreter can import
+    # what it needs: uv can report success while installing somewhere the
+    # runtime never reads (the user site, which -I disables).
+    # shellcheck disable=SC2086  # modules is a plain list of module names
+    if ! modules_import "${py}" ${modules}; then
+        info "${route} reported success but ${MISSING_MODULE} does not import from ${py} - trying the next route"
+        return 1
+    fi
+    ok "Python dependencies installed for ${label} (${route})"
+    return 0
+}
+
 install_requirements() {
-    # $1 = interpreter, $2 = label, $3 = "system" for a non-venv interpreter
-    local py="$1" label="$2" kind="${3:-venv}"
+    # $1 = interpreter, $2 = label, $3 = "system" for the system python3,
+    # $4 = modules that must import from that interpreter afterwards
+    local py="$1" label="$2" kind="${3:-venv}" modules="$4"
+    local usersite purelib
+    MISSING_MODULE=""
+    if [ "${kind}" = "runtime" ]; then IMPORT_FLAGS="-I"; else IMPORT_FLAGS=""; fi
+    if [ "${kind}" = "system" ]; then
+        DEPS_MANUAL_CMD="${UV_BIN:-uv} pip install --system --break-system-packages --python ${py} -r ${REQ_FILE}"
+    else
+        DEPS_MANUAL_CMD="${UV_BIN:-uv} pip install --python ${py} -r ${REQ_FILE}"
+    fi
     [ -x "${py}" ] || return 2
     if [ -n "${UV_BIN}" ]; then
         if [ "${kind}" = "system" ]; then
             # uv has no --user: install into this interpreter's user site
             # directory, which is on its sys.path and needs no privileges.
-            local usersite usersite_cmd='import site; print(site.getusersitepackages())'
-            usersite="$("${py}" -c "${usersite_cmd}" 2>/dev/null || true)"
+            usersite="$("${py}" -c 'import site; print(site.getusersitepackages())' 2>/dev/null || true)"
             if [ -n "${usersite}" ] && \
-               "${UV_BIN}" pip install --quiet --target "${usersite}" --python "${py}" -r "${REQ_FILE}" 2>&1 | tail -2; then
-                ok "Python dependencies installed for ${label} (uv --target)"
+               attempt_install "${py}" "${label}" "${modules}" "uv --target" \
+                   "${UV_BIN}" pip install --quiet --target "${usersite}" --python "${py}" -r "${REQ_FILE}"; then
                 return 0
             fi
-        elif "${UV_BIN}" pip install --quiet --python "${py}" -r "${REQ_FILE}" 2>&1 | tail -2; then
-            ok "Python dependencies installed for ${label} (uv)"
+        elif attempt_install "${py}" "${label}" "${modules}" "uv" \
+                 "${UV_BIN}" pip install --quiet --python "${py}" -r "${REQ_FILE}"; then
+            return 0
+        fi
+        # The routes above can report success while the interpreter still
+        # imports nothing (a standalone runtime Hermes starts with -I ignores
+        # the user site), so the remaining ones are tried whenever the import
+        # check fails: the interpreter's own environment, then its purelib.
+        if attempt_install "${py}" "${label}" "${modules}" "uv --system" \
+               "${UV_BIN}" pip install --quiet --system --python "${py}" -r "${REQ_FILE}"; then
+            return 0
+        fi
+        if attempt_install "${py}" "${label}" "${modules}" "uv --system --break-system-packages" \
+               "${UV_BIN}" pip install --quiet --system --break-system-packages --python "${py}" -r "${REQ_FILE}"; then
+            return 0
+        fi
+        purelib="$("${py}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
+        if [ -n "${purelib}" ] && \
+           attempt_install "${py}" "${label}" "${modules}" "uv --target purelib" \
+               "${UV_BIN}" pip install --quiet --target "${purelib}" --python "${py}" -r "${REQ_FILE}"; then
             return 0
         fi
     fi
     if "${py}" -m pip --version >/dev/null 2>&1; then
         # --user keeps the system environment clean; --break-system-packages is
         # what a PEP 668 ("externally managed") interpreter requires.
-        if "${py}" -m pip install --quiet --user --break-system-packages -r "${REQ_FILE}" 2>&1 | tail -2 \
-           || "${py}" -m pip install --quiet --break-system-packages -r "${REQ_FILE}" 2>&1 | tail -2; then
-            ok "Python dependencies installed for ${label} (pip)"
+        if attempt_install "${py}" "${label}" "${modules}" "pip --user" \
+               "${py}" -m pip install --quiet --user --break-system-packages -r "${REQ_FILE}" \
+           || attempt_install "${py}" "${label}" "${modules}" "pip" \
+               "${py}" -m pip install --quiet --break-system-packages -r "${REQ_FILE}"; then
             return 0
         fi
     fi
+    # Report what this interpreter still cannot import, for the caller's message.
+    # shellcheck disable=SC2086
+    modules_import "${py}" ${modules} || true
     return 1
 }
 
 # Two interpreters matter, and they are not the same one:
 #   - the system python3 runs the scheduled scripts (wiki watcher, triggers);
-#   - the Hermes runtime (its own venv) imports the Icarus plugin and the
-#     context enhancer, so it needs the same dependencies.
+#   - the Hermes runtime imports the Icarus plugin and the context enhancer,
+#     so it needs requests and fastembed.
 DEPS_MISSING=0
+DEPS_MANUAL_CMD=""
 SYSTEM_PY="$(command -v python3 || true)"
-if install_requirements "${SYSTEM_PY}" "system python3 (scheduled scripts)" "system"; then
+if install_requirements "${SYSTEM_PY}" "system python3 (scheduled scripts)" "system" "${SYSTEM_MODULES}"; then
     :
 else
-    fail "Could not install dependencies for ${SYSTEM_PY:-python3}"
+    fail "Could not install dependencies for ${SYSTEM_PY:-python3}${MISSING_MODULE:+ (${MISSING_MODULE} does not import)} - run: ${DEPS_MANUAL_CMD}"
     DEPS_MISSING=1
 fi
 
 # Hermes before v1.0 runs from its own venv; v1.0 runs from a standalone
-# interpreter under ~/.hermes/tools/python-<version>-<platform>/, with no venv.
+# interpreter under ~/.hermes/tools/python-<version>-<platform>/, started with
+# -I, and the sparse subprocess runs sys.executable. The standalone
+# interpreter is the runtime whenever it exists: installing into the venv
+# instead left the v1.0 runtime unable to import fastembed, so hybrid search
+# never ran, while the installer reported success.
 HERMES_PY="${HERMES_HOME}/hermes-agent/venv/bin/python"
-if [ ! -x "${HERMES_PY}" ] && [ -n "$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)" ]; then
+if [ -n "$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)" ]; then
     HERMES_PY="$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)"
 fi
 if [ -x "${HERMES_PY}" ]; then
-    if install_requirements "${HERMES_PY}" "Hermes runtime (plugin, context enhancer)"; then
+    if install_requirements "${HERMES_PY}" "Hermes runtime (plugin, context enhancer)" "runtime" "${HERMES_MODULES}"; then
         :
     else
-        fail "Could not install dependencies into the Hermes runtime (${HERMES_PY})"
+        fail "Could not install dependencies into the Hermes runtime (${HERMES_PY})${MISSING_MODULE:+ (${MISSING_MODULE} does not import)} - run: ${DEPS_MANUAL_CMD}"
         DEPS_MISSING=1
     fi
 else
-    warn "Hermes runtime interpreter not found at ${HERMES_PY} — skipped those dependencies"
-    info "If the plugin reports missing modules, run: ${UV_BIN:-uv} pip install --python <hermes venv python> -r requirements.txt"
+    warn "Hermes runtime interpreter not found (${HERMES_HOME}/tools/python-*/bin/python3, ${HERMES_PY}) — skipped those dependencies"
+    info "If the plugin reports missing modules, run: ${UV_BIN:-uv} pip install --python <hermes runtime python> -r requirements.txt"
 fi
 
 if [ "${DEPS_MISSING}" -eq 1 ]; then

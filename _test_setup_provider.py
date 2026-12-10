@@ -11,6 +11,7 @@ and runs them under bash, with temporary files only. Covered:
   v1.0 layout (~/.hermes/tools/...).
 """
 import os
+import shutil
 import subprocess
 import tempfile
 
@@ -138,11 +139,18 @@ with tempfile.TemporaryDirectory() as tmp:
     check("v1.0 layout: standalone interpreter found",
           f"PY={tmp}/tools/python-3.14.9+20261021-linux-x64/bin/python3" in out, out)
 
-    # Pre-1.0 layout wins when present.
+    # An installation upgraded from pre-1.0 keeps bin/uv and the old venv next
+    # to the v1.0 tools. The runtime Hermes starts is the standalone one.
     touch_exec(os.path.join(tmp, "bin/uv"))
     touch_exec(os.path.join(tmp, "hermes-agent/venv/bin/python"))
     rc, out = run(DETECT, tmp, {"PATH": "/usr/bin:/bin"}, epilogue=SHOW)
-    check("pre-1.0 layout: bin/uv found", f"UV={tmp}/bin/uv" in out, out)
+    check("both layouts: bin/uv found", f"UV={tmp}/bin/uv" in out, out)
+    check("both layouts: standalone interpreter wins over the venv",
+          f"PY={tmp}/tools/python-3.14.9+20261021-linux-x64/bin/python3" in out, out)
+
+    # Pre-1.0 layout: no tools directory at all.
+    shutil.rmtree(os.path.join(tmp, "tools"))
+    rc, out = run(DETECT, tmp, {"PATH": "/usr/bin:/bin"}, epilogue=SHOW)
     check("pre-1.0 layout: venv interpreter found",
           f"PY={tmp}/hermes-agent/venv/bin/python" in out, out)
 

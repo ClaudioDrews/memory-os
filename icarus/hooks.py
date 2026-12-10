@@ -421,6 +421,14 @@ def _semantic_recall(query, top_k=2, threshold=0.72, session_id=None, session_to
         error = embedding.error
         if error is None and level in ("lexical", "sqlite"):
             error = "qdrant_semantic_search_unavailable"
+        if error is None and sparse is None and getattr(context_enhancer, "SPARSE_ERROR", None) == "fastembed_not_installed":
+            # Hybrid search is a documented feature; without fastembed its
+            # keyword half is gone on every turn, and nothing said so.
+            logger.warning(
+                "icarus: hybrid (BM25) retrieval is off - fastembed does not import from %s",
+                getattr(context_enhancer, "_FASTEMBED_PYTHON", "the Hermes runtime"),
+            )
+            error = "hybrid_search_unavailable"
         if level in ("hybrid", "dense-only"):
             # Recall is use: reset the decay clock of the chunks returned, as
             # the CLI path (enhance_prompt) always did.
@@ -461,6 +469,14 @@ def _search_qdrant(query, top_k=2, threshold=0.72):
 
 def _memory_warning_context(error_code):
     """Build trusted prompt context that requires a visible user warning."""
+    if error_code == "hybrid_search_unavailable":
+        return (
+            "[memory-retrieval-warning]\n"
+            "Hybrid Wiki retrieval is degraded (hybrid_search_unavailable): BM25 keyword "
+            "matching is off because fastembed is not installed for the Hermes runtime, "
+            "so only dense semantic matches are retrieved and exact terms can be missed. "
+            "Mention this limitation when it affects the answer."
+        )
     warning = _MEMORY_DEGRADED_WARNING or (
         "⚠️ Semantic Wiki search is temporarily unavailable; "
         "this response may use incomplete context."

@@ -20,6 +20,7 @@ import uuid
 import hashlib
 import sqlite3
 import subprocess
+import sysconfig
 import requests
 import argparse
 import re
@@ -70,11 +71,42 @@ SPARSE_QUERY_ENABLED = os.environ.get(
 
 # Default: use current Python if venv not configured
 _FASTEMBED_PYTHON = FASTEMBED_VENV if FASTEMBED_VENV else sys.executable
-_FASTEMBED_SITEPKGS = os.environ.get(
-    "FASTEMBED_SITEPKGS",
-    os.path.join(os.path.dirname(sys.executable), "../lib/python3.12/site-packages")
-)
+# An explicit FASTEMBED_SITEPKGS wins; otherwise it is resolved from the child
+# interpreter itself, on first use (see _fastembed_sitepkgs). The old default,
+# <bindir>/../lib/python3.12/site-packages, named a directory that exists for
+# no other Python version - the Hermes v1.0 runtime is 3.14 - so the child
+# never got a usable path from it.
+_FASTEMBED_SITEPKGS = os.environ.get("FASTEMBED_SITEPKGS", "")
 BM25_MODEL = "Qdrant/bm25"
+
+# Why the last embed_query_sparse() call returned None (None when it worked):
+# "sparse_query_disabled", "fastembed_not_installed", "sparse_embedding_failed".
+SPARSE_ERROR: Optional[str] = None
+
+
+def _fastembed_sitepkgs() -> str:
+    """Return the site-packages directory of the interpreter that runs the sparse child.
+
+    Resolved once and cached: the child's own sysconfig when it is another
+    interpreter (FASTEMBED_VENV), this interpreter's when it is sys.executable.
+    """
+    global _FASTEMBED_SITEPKGS
+    if _FASTEMBED_SITEPKGS:
+        return _FASTEMBED_SITEPKGS
+    path = ""
+    if _FASTEMBED_PYTHON != sys.executable:
+        try:
+            probe = subprocess.run(
+                [_FASTEMBED_PYTHON, "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+                capture_output=True, text=True, timeout=10,
+            )
+            path = probe.stdout.strip() if probe.returncode == 0 else ""
+        except Exception:
+            path = ""
+    if not path:
+        path = sysconfig.get_paths()["purelib"]
+    _FASTEMBED_SITEPKGS = path
+    return path
 
 # Lineage config (profile-aware)
 # Ensure the scripts dir is importable both when run standalone and when
@@ -293,12 +325,18 @@ def embed_query_sparse(text: str) -> Optional[Tuple[List[int], List[float]]]:
     1" here. The effect was silent: every query fell back to dense-only and
     hybrid (BM25) retrieval never ran, on any install that did not export the
     variable by hand.
+
+    The reason for a None return is left in SPARSE_ERROR.
     """
+    global SPARSE_ERROR
     if not SPARSE_QUERY_ENABLED:
+        SPARSE_ERROR = "sparse_query_disabled"
         return None
+    sitepkgs = ""
     try:
+        sitepkgs = _fastembed_sitepkgs()
         child_env = dict(os.environ)
-        child_env["FASTEMBED_SITEPKGS"] = _FASTEMBED_SITEPKGS
+        child_env["FASTEMBED_SITEPKGS"] = sitepkgs
         result = subprocess.run(
             [_FASTEMBED_PYTHON, "-c", """\
 import os, sys, json
@@ -321,9 +359,25 @@ print(json.dumps({"indices": sparse.indices.tolist(), "values": sparse.values.to
                 f"{detail[-1] if detail else 'no output'}"
             )
         data = json.loads(result.stdout.strip())
+        SPARSE_ERROR = None
         return data["indices"], data["values"]
     except Exception as e:
-        print(f"[CE-ERROR] Embedding sparse failed: {e}", file=sys.stderr)
+        if "No module named 'fastembed'" in str(e):
+            # The installer promises hybrid search; without fastembed the
+            # keyword half is gone on every turn. Name the interpreter and the
+            # command that fixes it instead of leaving a bare traceback line.
+            SPARSE_ERROR = "fastembed_not_installed"
+            print(
+                f"[CE-ERROR] Embedding sparse failed: fastembed does not import from "
+                f"{_FASTEMBED_PYTHON} (site-packages: {sitepkgs or 'unresolved'}) - hybrid "
+                f"(BM25) retrieval is off and every query falls back to dense-only. "
+                f"Install it into that interpreter: uv pip install --python "
+                f"{_FASTEMBED_PYTHON} -r requirements.txt",
+                file=sys.stderr,
+            )
+        else:
+            SPARSE_ERROR = "sparse_embedding_failed"
+            print(f"[CE-ERROR] Embedding sparse failed: {e}", file=sys.stderr)
         return None
 
 
