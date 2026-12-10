@@ -28,7 +28,7 @@ def get_qdrant_client() -> AsyncQdrantClient:
     return _client
 
 
-async def ensure_collection(client: AsyncQdrantClient) -> None:
+async def ensure_collection(client: AsyncQdrantClient, name: str | None = None) -> None:
     """Ensures the hybrid collection exists with dense + sparse configs.
 
     Uses ``collection_exists`` rather than listing collections: the logical
@@ -38,17 +38,18 @@ async def ensure_collection(client: AsyncQdrantClient) -> None:
     raises a 400 (alias already exists) and crashed the worker on every
     startup.
     """
+    name = name or COLLECTION_NAME
     try:
-        exists = await client.collection_exists(COLLECTION_NAME)
+        exists = await client.collection_exists(name)
         if exists:
-            logger.info(f"Collection {COLLECTION_NAME} already exists")
+            logger.info(f"Collection {name} already exists")
         else:
             logger.info(
-                f"Creating collection {COLLECTION_NAME} with "
+                f"Creating collection {name} with "
                 f"dense={EMBEDDING_DIMS} dims + sparse BM25"
             )
             await client.create_collection(
-                collection_name=COLLECTION_NAME,
+                collection_name=name,
                 vectors_config={
                     "dense": VectorParams(
                         size=EMBEDDING_DIMS,

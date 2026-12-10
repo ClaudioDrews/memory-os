@@ -1,0 +1,260 @@
+"""Offline tests for semantic recall over past conversations (v0.4.0).
+
+The worker indexes Hermes conversations (state.db) into a Qdrant collection;
+Icarus searches it with the same query embedding it uses for the wiki.
+"""
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / 'scripts'), str(ROOT / 'docker/worker')]
+from tasks import session_index as si  # noqa: E402
+from icarus import hooks  # noqa: E402
+from scripts import context_enhancer as ce  # noqa: E402
+
+NOW = 1_800_000_000.0
+
+
+def make_state_db(path, rows, with_active=True):
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT)")
+    active = ", active INTEGER NOT NULL DEFAULT 1" if with_active else ""
+    con.execute(
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, "
+        f"role TEXT, content TEXT, tool_calls TEXT, timestamp REAL{active})"
+    )
+    con.executemany("INSERT OR IGNORE INTO sessions VALUES (?, ?)",
+                    {(r[0], f"title {r[0]}") for r in rows})
+    for r in rows:
+        if with_active:
+            con.execute("INSERT INTO messages (session_id, role, content, timestamp, active) "
+                        "VALUES (?, ?, ?, ?, ?)", r if len(r) == 5 else (*r, 1))
+        else:
+            con.execute("INSERT INTO messages (session_id, role, content, timestamp) "
+                        "VALUES (?, ?, ?, ?)", r[:4])
+    con.commit()
+    con.close()
+
+
+def add_rows(path, rows):
+    con = sqlite3.connect(path)
+    for r in rows:
+        con.execute("INSERT INTO messages (session_id, role, content, timestamp, active) "
+                    "VALUES (?, ?, ?, ?, ?)", r if len(r) == 5 else (*r, 1))
+    con.commit()
+    con.close()
+
+
+class ExchangeTests(unittest.TestCase):
+    def test_user_message_and_replies_form_one_exchange(self):
+        rows = [
+            {"id": 1, "session_id": "s", "role": "user", "content": "q1", "timestamp": 10, "title": "t"},
+            {"id": 2, "session_id": "s", "role": "assistant", "content": "", "timestamp": 11, "title": "t"},
+            {"id": 3, "session_id": "s", "role": "assistant", "content": "a1", "timestamp": 12, "title": "t"},
+            {"id": 4, "session_id": "s", "role": "user", "content": "q2", "timestamp": NOW - 5, "title": "t"},
+            {"id": 5, "session_id": "s", "role": "assistant", "content": "a2", "timestamp": NOW - 4, "title": "t"},
+        ]
+        ex = si.build_exchanges(rows, NOW, settle_seconds=600)
+        self.assertEqual([e["user_id"] for e in ex], [1, 4])
+        self.assertEqual(ex[0]["assistant"], ["a1"])  # tool-call-only turn (no text) dropped
+        self.assertTrue(ex[0]["closed"])   # a later user message closes it
+        self.assertFalse(ex[1]["closed"])  # last exchange, still recent
+        self.assertEqual(si.exchange_text(ex[0]), "User: q1\nAssistant: a1")
+
+    def test_secrets_are_redacted(self):
+        text = si.redact("key sk-or-v1-abcdefghijklmnopqrstuv and OPENROUTER_API_KEY=abcd1234efgh "
+                         "and ghp_" + "a" * 30 + " and Bearer abcdefghijklmnopqrstu")
+        self.assertNotIn("abcdefghijklmnopqrstuv", text)
+        self.assertNotIn("abcd1234efgh", text)
+        self.assertNotIn("a" * 30, text)
+        self.assertIn("OPENROUTER_API_KEY=[REDACTED]", text)
+
+    def test_point_id_is_stable(self):
+        self.assertEqual(si.point_id("s", 1), si.point_id("s", 1))
+        self.assertNotEqual(si.point_id("s", 1), si.point_id("s", 2))
+
+
+class IndexTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        self.db = str(root / "state.db")
+        self.state_file = str(root / "memory-os-session-index.json")
+        self.qdrant = AsyncMock()
+        self.embed = AsyncMock(return_value=[0.1, 0.2])
+        self.patches = [
+            patch.object(si, "STATE_DB_PATH", self.db),
+            patch.object(si, "SESSION_INDEX_STATE", self.state_file),
+            patch.object(si, "SESSION_INDEX_ENABLED", True),
+            patch.object(si, "ensure_collection", AsyncMock()),
+            patch.object(si, "get_embedding", self.embed),
+            patch.object(si, "get_sparse_embedding", Mock(return_value={"indices": [1], "values": [1.0]})),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def upserted(self):
+        return [c.kwargs["points"][0] for c in self.qdrant.upsert.await_args_list]
+
+    async def test_closed_exchanges_are_indexed_once(self):
+        make_state_db(self.db, [
+            ("s1", "user", "Como configuro o backup do servidor?", NOW - 3000),
+            ("s1", "assistant", "Use restic com um timer diário.", NOW - 2990),
+            ("s1", "tool", "tool output never indexed", NOW - 2980),
+            ("s1", "user", "E a retenção?", NOW - 2000),
+            ("s1", "assistant", "Mantenha 7 diários e 4 semanais.", NOW - 1990),
+        ])
+        result = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(result["indexed"], 2)
+        points = self.upserted()
+        self.assertEqual(points[0].payload["source"], "session")
+        self.assertEqual(points[0].payload["session_id"], "s1")
+        self.assertIn("restic", points[0].payload["text"])
+        self.assertNotIn("tool output", points[0].payload["text"])
+        self.assertEqual(points[0].id, si.point_id("s1", 1))
+        self.assertEqual(set(points[0].vector), {"dense", "sparse"})
+
+        again = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(again["status"], "idle")
+        self.assertEqual(self.embed.await_count, 2)
+
+    async def test_open_exchange_waits_then_is_indexed(self):
+        make_state_db(self.db, [
+            ("s1", "user", "pergunta antiga", NOW - 5000),
+            ("s1", "assistant", "resposta antiga", NOW - 4990),
+            ("s2", "user", "pergunta em andamento", NOW - 30),
+            ("s2", "assistant", "resposta parcial", NOW - 20),
+        ])
+        first = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(first["indexed"], 1)
+        # The reply grows before the exchange settles.
+        add_rows(self.db, [("s2", "assistant", "resposta completa", NOW + 10)])
+        second = await si.index_sessions(self.qdrant, now=NOW + 1000)
+        self.assertEqual(second["indexed"], 1)
+        self.assertEqual(second["unchanged"], 0)
+        text = self.upserted()[-1].payload["text"]
+        self.assertIn("resposta parcial", text)
+        self.assertIn("resposta completa", text)
+        third = await si.index_sessions(self.qdrant, now=NOW + 2000)
+        self.assertEqual(third["status"], "idle")
+
+    async def test_inactive_rows_are_skipped(self):
+        make_state_db(self.db, [
+            ("s1", "user", "kept question", NOW - 3000, 1),
+            ("s1", "assistant", "compacted reply", NOW - 2990, 0),
+            ("s1", "assistant", "visible reply", NOW - 2980, 1),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        text = self.upserted()[0].payload["text"]
+        self.assertIn("visible reply", text)
+        self.assertNotIn("compacted", text)
+
+    async def test_schema_without_active_column(self):
+        make_state_db(self.db, [
+            ("s1", "user", "older Hermes question", NOW - 3000),
+            ("s1", "assistant", "older Hermes answer", NOW - 2990),
+        ], with_active=False)
+        result = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(result["indexed"], 1)
+
+    async def test_disabled_or_missing_db_does_nothing(self):
+        with patch.object(si, "SESSION_INDEX_ENABLED", False):
+            self.assertEqual((await si.index_sessions(self.qdrant))["status"], "disabled")
+        self.assertEqual((await si.index_sessions(self.qdrant))["status"], "no_state_db")
+        self.qdrant.upsert.assert_not_called()
+
+    async def test_per_run_cap_resumes_next_run(self):
+        rows = []
+        for i in range(5):
+            rows += [("s1", "user", f"q{i}", NOW - 9000 + i * 10), ("s1", "assistant", f"a{i}", NOW - 8995 + i * 10)]
+        make_state_db(self.db, rows)
+        with patch.object(si, "MAX_EXCHANGES_PER_RUN", 2):
+            self.assertEqual((await si.index_sessions(self.qdrant, now=NOW))["indexed"], 2)
+            self.assertEqual((await si.index_sessions(self.qdrant, now=NOW))["indexed"], 2)
+            self.assertEqual((await si.index_sessions(self.qdrant, now=NOW))["indexed"], 1)
+            self.assertEqual((await si.index_sessions(self.qdrant, now=NOW))["status"], "idle")
+        self.assertEqual(len({p.id for p in self.upserted()}), 5)
+
+    async def test_batch_boundary_does_not_cut_an_exchange(self):
+        rows = []
+        for i in range(3):
+            rows += [("s1", "user", f"q{i}", NOW - 9000 + i * 10),
+                     ("s1", "assistant", f"a{i}", NOW - 8995 + i * 10),
+                     ("s1", "assistant", f"b{i}", NOW - 8994 + i * 10)]
+        make_state_db(self.db, rows)
+        with patch.object(si, "READ_BATCH", 5):  # cuts the second exchange after its first reply
+            while (await si.index_sessions(self.qdrant, now=NOW))["status"] != "idle":
+                pass
+        texts = {p.payload["user_message_id"]: p.payload["text"] for p in self.upserted()}
+        self.assertEqual(sorted(texts), [1, 4, 7])
+        self.assertIn("b1", texts[4])
+
+
+class RecallTests(unittest.TestCase):
+    def test_semantic_hits_come_first_one_per_session(self):
+        semantic = [{"session_id": "a", "title": "Backups", "when": "2026-12-01 10:00",
+                     "text": "User: ...", "score": 0.71}]
+        keyword = [{"session_id": "a", "title": "Backups", "when": "", "snippet": "x"},
+                   {"session_id": "b", "title": "Other", "when": "", "snippet": "y"}]
+        merged = hooks._merge_session_results(semantic, keyword)
+        self.assertEqual([m["session_id"] for m in merged], ["a", "b"])
+        self.assertEqual(merged[0]["match"], "semantic")
+
+    def test_paraphrased_question_recalls_past_conversation(self):
+        # No word in common with the stored exchange: only meaning links them.
+        hit = {"session_id": "old", "title": "Servidor", "when": "2026-12-01 10:00",
+               "text": "User: Como configuro o backup do servidor?\nAssistant: Use restic com um timer diário.",
+               "score": 0.62}  # near the gate: token-overlap pruning would drop it
+        strong_fabric = {"id": "f1", "summary": "what tool keeps copies of my files safe", "agent": "t"}
+        old_tokens = hooks._last_query_tokens
+        hooks._last_query_tokens = set()
+        hooks._injected_sessions.clear()
+        try:
+            with patch.object(hooks.state, "recall", return_value=[strong_fabric]), \
+                 patch.object(hooks.state, "log_recall"), \
+                 patch.object(hooks, "_semantic_recall", return_value=([], None, [hit])) as sem, \
+                 patch.object(hooks, "_search_sessions", return_value=[]), \
+                 patch.object(hooks, "_search_facts", return_value=[]):
+                result = hooks.pre_llm_call(session_id="now", user_message="what tool keeps copies of my files safe",
+                                            is_first_turn=True)
+        finally:
+            hooks._last_query_tokens = old_tokens
+        self.assertEqual(sem.call_args.kwargs["session_id"], "now")
+        context = result["context"]
+        self.assertIn("[sessions]", context)
+        self.assertIn("restic", context)
+        self.assertIn("semantic 0.62", context)
+
+    def test_session_search_request_gates_and_excludes_current(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {"result": {"points": [
+            {"id": "p", "score": 0.8, "payload": {"session_id": "old", "title": "T",
+                                                   "timestamp": "2026-12-01T10:00:00+00:00",
+                                                   "text": "User: q\nAssistant: a"}}]}}
+        with patch.object(ce.requests, "post", return_value=response) as post:
+            hits = ce.search_sessions_semantic([0.1], exclude_session_id="now", top_k=2, score_threshold=0.6)
+        body = post.call_args.kwargs["json"]
+        self.assertTrue(post.call_args.args[0].endswith(f"/collections/{ce.SESSION_COLLECTION}/points/query"))
+        self.assertEqual(body["score_threshold"], 0.6)
+        self.assertEqual(body["filter"]["must_not"][0]["match"]["value"], "now")
+        self.assertEqual(hits[0]["when"], "2026-12-01 10:00")
+        self.assertEqual(hits[0]["match"], "semantic")
+
+    def test_session_search_without_collection_or_vector_is_empty(self):
+        with patch.object(ce.requests, "post", return_value=Mock(status_code=404)):
+            self.assertEqual(ce.search_sessions_semantic([0.1]), [])
+        self.assertEqual(ce.search_sessions_semantic(None), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

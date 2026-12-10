@@ -391,6 +391,65 @@ def search_knowledge_base(
         return []
 
 
+SESSION_COLLECTION = os.environ.get("SESSION_COLLECTION") or f"{COLLECTION}_sessions"
+SESSION_SCORE_THRESHOLD = float(os.environ.get("SESSION_SCORE_THRESHOLD", "0.6"))
+
+
+def search_sessions_semantic(
+    dense_vector: Optional[List[float]],
+    exclude_session_id: str = "",
+    top_k: int = 2,
+    score_threshold: float = SESSION_SCORE_THRESHOLD,
+) -> List[Dict]:
+    """Semantic search over the agent's past conversations.
+
+    The worker indexes each user message and the replies that follow it into
+    SESSION_COLLECTION (docker/worker/tasks/session_index.py). The query is
+    dense-only so the cosine threshold can gate relevance; the current
+    session is excluded. Fail-open: returns [] when the vector, the
+    collection or Qdrant is missing.
+    """
+    if not dense_vector:
+        return []
+    body = {
+        "query": dense_vector,
+        "using": "dense",
+        "limit": top_k,
+        "score_threshold": score_threshold,
+        "with_payload": True,
+    }
+    if exclude_session_id:
+        body["filter"] = {"must_not": [{"key": "session_id", "match": {"value": exclude_session_id}}]}
+    try:
+        resp = requests.post(
+            f"{QDRANT_URL}/collections/{SESSION_COLLECTION}/points/query",
+            headers={"Content-Type": "application/json",
+                     **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
+            json=body,
+            timeout=REQUEST_TIMEOUT,
+        )
+        if resp.status_code == 404:
+            return []  # nothing indexed yet
+        resp.raise_for_status()
+        raw = resp.json().get("result", {})
+        points = raw if isinstance(raw, list) else raw.get("points", [])
+    except Exception as e:
+        print(f"[CE-ERROR] session search failed: {e}", file=sys.stderr)
+        return []
+    out = []
+    for r in points:
+        payload = r.get("payload", {}) or {}
+        out.append({
+            "session_id": payload.get("session_id", ""),
+            "title": payload.get("title", ""),
+            "when": (payload.get("timestamp") or "")[:16].replace("T", " "),
+            "text": _strip_prompt_injection(payload.get("text", "") or ""),
+            "score": r.get("score", 0),
+            "match": "semantic",
+        })
+    return out
+
+
 # ─── Fallback: Lexical Search in Vault ──────────────────────────────────────
 
 def tokenize_query(text: str) -> List[str]:

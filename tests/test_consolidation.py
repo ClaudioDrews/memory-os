@@ -239,7 +239,7 @@ class CaptureTests(unittest.TestCase):
 
     def test_recall_gate_is_per_session(self):
         item={'id':'item','summary':'backups on Tuesday','agent':'test'}
-        with patch.object(state,'recall',return_value=[item]),patch.object(state,'log_recall'),patch.object(hooks,'_search_qdrant_with_status',return_value=([],None)),patch.object(hooks,'_search_sessions',return_value=[]):
+        with patch.object(state,'recall',return_value=[item]),patch.object(state,'log_recall'),patch.object(hooks,'_semantic_recall',return_value=([],None,[])),patch.object(hooks,'_search_sessions',return_value=[]):
             a=lifecycle.pre_llm_call('a','find Tuesday backups')
             b=lifecycle.pre_llm_call('b','find Tuesday backups')
             self.assertIsNotNone(a);self.assertIsNotNone(b)
@@ -277,7 +277,7 @@ class RecallTests(unittest.TestCase):
                           ' The archive runs every Tuesday at 03:00 UTC.'}
         with patch.object(state, 'recall', return_value=[entry]), \
              patch.object(state, 'log_recall'), \
-             patch.object(hooks, '_search_qdrant_with_status', return_value=([], None)), \
+             patch.object(hooks, '_semantic_recall', return_value=([], None, [])), \
              patch.object(hooks, '_search_sessions', return_value=[]), \
              patch.object(hooks, '_apply_collapse', side_effect=lambda q, f, d, s, facts: (f, d, s, facts)):
             hooks._last_query_tokens = set()

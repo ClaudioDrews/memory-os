@@ -355,6 +355,19 @@ def _search_qdrant_with_status(query, top_k=2, threshold=0.72):
     Returns ``(results, error_code)``. Failures remain fail-open, but callers
     receive a stable error code so degraded semantic recall is not silent.
     """
+    results, error, _sessions = _semantic_recall(query, top_k=top_k, threshold=threshold)
+    return results, error
+
+
+def _semantic_recall(query, top_k=2, threshold=0.72, session_id=None, session_top_k=2):
+    """Wiki search plus, when ``session_id`` is given, past conversations.
+
+    One query embedding serves both: the knowledge base (hybrid, with the
+    4-level fallback) and the conversation collection the worker fills from
+    state.db (dense, gated by SESSION_SCORE_THRESHOLD, current session
+    excluded). Returns ``(wiki_results, error_code, session_results)``.
+    """
+    session_hits = []
     old_api_key = os.environ.get("OPENROUTER_API_KEY")
     try:
         # context_enhancer reads OPENROUTER_API_KEY at module level;
@@ -375,10 +388,18 @@ def _search_qdrant_with_status(query, top_k=2, threshold=0.72):
         error = embedding.error
         if error is None and level in ("lexical", "sqlite"):
             error = "qdrant_semantic_search_unavailable"
-        return results, error
+        if session_id is not None and embedding.vector:
+            try:
+                session_hits = context_enhancer.search_sessions_semantic(
+                    embedding.vector, exclude_session_id=session_id or "",
+                    top_k=session_top_k,
+                )
+            except Exception:
+                logger.warning("icarus: semantic session search failed", exc_info=True)
+        return results, error, session_hits
     except Exception:
         logger.warning("icarus: Qdrant semantic search failed", exc_info=True)
-        return [], "semantic_search_failed"
+        return [], "semantic_search_failed", session_hits
 
     finally:
         # Restore original env state — never leave a mutation behind.
@@ -428,6 +449,31 @@ def _resolve_state_db():
         if c and c.exists():
             return c
     return None
+
+
+def _merge_session_results(semantic, keyword, limit=3):
+    """Semantic conversation hits first, then keyword (FTS5) hits from other
+    sessions, at most ``limit`` and one per session."""
+    out, seen = [], set()
+    for hit in semantic or []:
+        sid = hit.get("session_id", "")
+        if sid in seen:
+            continue
+        seen.add(sid)
+        out.append({
+            "session_id": sid,
+            "title": hit.get("title", ""),
+            "when": hit.get("when", ""),
+            "snippet": hit.get("text", ""),
+            "score": hit.get("score"),
+            "match": "semantic",
+        })
+    for hit in keyword or []:
+        if hit.get("session_id", "") in seen:
+            continue
+        seen.add(hit.get("session_id", ""))
+        out.append(hit)
+    return out[:limit]
 
 
 def _search_sessions(query, current_session_id="", top_k=2):
@@ -779,9 +825,12 @@ def _apply_collapse(query, fabric, qdrant, sessions, facts):
                 "rank": i,
             })
         for i, s in enumerate(sessions):
+            sc = s.get("score") if s.get("match") == "semantic" else None
             candidates.append({
                 "key": ("sessions", i), "source": "sessions",
-                "text": _session_text(s), "score": None, "rank": i,
+                "text": _session_text(s),
+                "score": float(sc) if isinstance(sc, (int, float)) else None,
+                "rank": i,
             })
         for i, f in enumerate(facts):
             candidates.append({
@@ -801,6 +850,10 @@ def _apply_collapse(query, fabric, qdrant, sessions, facts):
             amplify_gain=_COLLAPSE_GAIN, amplify_cap=_COLLAPSE_CAP,
         )
         keep = {c["key"] for c in survivors}
+        # A semantic conversation hit already passed a cosine gate; it matches
+        # by meaning, so token overlap with the query is low by design and
+        # must not prune it.
+        keep |= {("sessions", i) for i, s in enumerate(sessions) if s.get("match") == "semantic"}
 
         if _COLLAPSE_DEBUG:
             _log_collapse_debug(candidates, qtokens, survivors)
@@ -868,16 +921,20 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
     qdrant_results = []
     memory_warning = None
     if not is_social:
-        qdrant_results, memory_warning = _search_qdrant_with_status(
-            user_message, top_k=2, threshold=0.55
+        qdrant_results, memory_warning, semantic_sessions = _semantic_recall(
+            user_message, top_k=2, threshold=0.55, session_id=session_id or "",
         )
+    else:
+        semantic_sessions = []
 
     # ── Session history (FTS5 over state.db) — the layer that holds
     #    "this was already built in a prior session". No automatic injection
     #    existed before; this is new. ──
     session_results = []
     if not is_social:
-        session_results = _search_sessions(user_message, session_id, top_k=2)
+        session_results = _merge_session_results(
+            semantic_sessions, _search_sessions(user_message, session_id, top_k=2)
+        )
 
     # ── fact_store probe (durable user/environment facts) — first turn only,
     #    to avoid per-turn cost. ──
@@ -968,9 +1025,11 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
                 continue
             _injected_sessions.add(sid)
             title = s.get("title") or "(untitled)"
-            snippet = _sanitize_context_text(s.get("snippet", ""), max_len=200)
+            semantic = s.get("match") == "semantic"
+            snippet = _sanitize_context_text(s.get("snippet", ""), max_len=400 if semantic else 200)
             when = s.get("when", "")
-            lines.append(f"  [{when}] {title}: {snippet}")
+            tag = f" (semantic {float(s.get('score') or 0):.2f})" if semantic else ""
+            lines.append(f"  [{when}] {title}{tag}: {snippet}")
             emitted += 1
         if emitted:
             parts.append("\n".join(lines))

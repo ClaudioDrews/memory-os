@@ -111,8 +111,8 @@ class LocalEmbeddingTests(unittest.TestCase):
                 mock.patch.object(hooks.state, "recall", return_value=[]),
                 mock.patch.object(
                     hooks,
-                    "_search_qdrant_with_status",
-                    return_value=([], "embedding_timeout"),
+                    "_semantic_recall",
+                    return_value=([], "embedding_timeout", []),
                 ),
                 mock.patch.object(hooks, "_search_sessions", return_value=[]),
                 mock.patch.object(hooks, "_search_facts", return_value=[]),

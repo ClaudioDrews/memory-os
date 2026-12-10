@@ -87,6 +87,10 @@ services:
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-deepseek/deepseek-v4.1-flash}
       STATE_DB_PATH: /hermes/state.db
       WIKI_PATH: /wiki
+      # Conversations (state.db) indexed for semantic recall every 10 minutes
+      SESSION_INDEX_ENABLED: "${SESSION_INDEX_ENABLED:-1}"
+      SESSION_INDEX_SETTLE_SECONDS: "${SESSION_INDEX_SETTLE_SECONDS:-600}"
+      SESSION_INDEX_MAX_PER_RUN: "${SESSION_INDEX_MAX_PER_RUN:-200}"
     volumes:
       - ${MEMORY_OS_WIKI_PATH:-./wiki}:/wiki:ro
       - ${MEMORY_OS_HERMES_HOME:-./hermes}:/hermes:rw

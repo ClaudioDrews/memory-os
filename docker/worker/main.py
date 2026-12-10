@@ -30,6 +30,7 @@ from arq.connections import RedisSettings
 from tasks.ingestion import ingest_memory
 from tasks.reflection import reflect_on_memories, micro_reflection
 from tasks.file_ingestion import ingest_file
+from tasks.session_index import index_sessions
 
 # ─── Redis configuration ────────────────────────────────────────────────────
 REDIS_HOST = os.environ.get("REDIS_HOST", "redis-maas")
@@ -76,6 +77,11 @@ async def process_reflection(ctx):
     return await reflect_on_memories(ctx["qdrant"])
 
 
+async def process_session_index(ctx):
+    """ARQ job: index new conversation exchanges from state.db for semantic recall."""
+    return await index_sessions(ctx["qdrant"])
+
+
 async def process_micro_reflection(ctx):
     """ARQ job: runs on-demand micro-reflection (Phase 3)."""
     return await micro_reflection(ctx["qdrant"])
@@ -85,7 +91,7 @@ async def process_micro_reflection(ctx):
 class WorkerSettings:
     """ARQ worker settings."""
     redis_settings = redis_settings
-    functions = [process_ingestion, process_reflection, process_micro_reflection, process_wiki_file]
+    functions = [process_ingestion, process_reflection, process_micro_reflection, process_wiki_file, process_session_index]
     on_startup = startup
     on_shutdown = shutdown
     max_jobs = int(os.environ.get("ARQ_MAX_JOBS", "10"))
@@ -95,6 +101,8 @@ class WorkerSettings:
         # Reflection every 2 hours (minute 0 of even hours)
         cron(process_reflection, hour={0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22}, minute=0),
         # Micro-reflection now triggered via reflection_trigger.py (idle + budget)
+        # Conversations: index closed exchanges for semantic recall every 10 minutes
+        cron(process_session_index, minute=set(range(0, 60, 10)), run_at_startup=True, unique=True),
     ]
 
 

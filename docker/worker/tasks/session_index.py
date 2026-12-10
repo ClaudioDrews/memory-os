@@ -1,0 +1,251 @@
+"""
+Tasks — semantic index of the agent's conversations.
+
+Hermes logs every message in state.db (SQLite). Its own session_search and the
+Icarus [sessions] layer search that table by keyword (FTS5), so a question
+asked in other words than the original conversation found nothing. This job
+reads state.db read-only, groups each user message with the assistant replies
+that follow it (one "exchange"), redacts common secret formats and upserts the
+exchange into a dedicated Qdrant collection with dense and BM25 vectors. Icarus
+searches that collection at recall time.
+
+- Point ids are derived from (session id, user message id), so re-indexing an
+  exchange replaces it instead of duplicating it.
+- An exchange is indexed once it is closed: a later user message exists in its
+  session, or its last message is older than SESSION_INDEX_SETTLE_SECONDS.
+- Progress lives in a small JSON state file next to state.db: the id below
+  which every exchange is indexed, plus the content hash of each exchange
+  indexed above it, so an unchanged exchange is never embedded twice.
+- Tool messages, tool-call-only assistant turns and inactive (compacted or
+  deleted) rows are skipped.
+"""
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import PointStruct
+
+from services.embedding import get_embedding
+from services.local_qdrant import ensure_collection
+from services.sparse_embedding import get_sparse_embedding
+
+logger = logging.getLogger("cognitive-worker.session-index")
+
+COLLECTION_NAME = os.environ.get("COLLECTION_NAME", "knowledge_base")
+SESSION_COLLECTION = os.environ.get("SESSION_COLLECTION") or f"{COLLECTION_NAME}_sessions"
+STATE_DB_PATH = os.environ.get("STATE_DB_PATH", "/hermes/state.db")
+SESSION_INDEX_STATE = os.environ.get(
+    "SESSION_INDEX_STATE",
+    str(Path(STATE_DB_PATH).with_name("memory-os-session-index.json")),
+)
+SESSION_INDEX_ENABLED = os.environ.get("SESSION_INDEX_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+SETTLE_SECONDS = int(os.environ.get("SESSION_INDEX_SETTLE_SECONDS", "600"))
+MAX_EXCHANGES_PER_RUN = int(os.environ.get("SESSION_INDEX_MAX_PER_RUN", "200"))
+READ_BATCH = 2000
+USER_CHARS = 1500
+ASSISTANT_CHARS = 2500
+
+_NAMESPACE = uuid.UUID("6f6a1f7e-3c55-4a0e-9d55-6d656d6f7279")
+
+# Common secret formats. Conversations are indexed verbatim otherwise, and a
+# pasted key must not become searchable context for every later prompt.
+_SECRET_PATTERNS = [
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{20,}"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}"),
+    re.compile(r"(?i)\b([A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\s*[=:]\s*['\"]?[^\s'\"]{8,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+]
+
+
+def redact(text: str) -> str:
+    for pattern in _SECRET_PATTERNS:
+        if pattern.groups:
+            text = pattern.sub(lambda m: f"{m.group(1)}=[REDACTED]", text)
+        else:
+            text = pattern.sub("[REDACTED]", text)
+    return text
+
+
+def _clip(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def point_id(session_id: str, user_message_id: int) -> str:
+    return str(uuid.uuid5(_NAMESPACE, f"{session_id}:{user_message_id}"))
+
+
+def _load_state(path: str) -> dict:
+    try:
+        data = json.loads(Path(path).read_text())
+        return {"checkpoint": int(data.get("checkpoint", 0)), "open": dict(data.get("open", {}))}
+    except (OSError, ValueError, TypeError):
+        return {"checkpoint": 0, "open": {}}
+
+
+def _save_state(path: str, state: dict) -> None:
+    target = Path(path)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    os.replace(tmp, target)
+
+
+def _columns(con: sqlite3.Connection, table: str) -> set:
+    return {row[1] for row in con.execute(f"PRAGMA table_info({table})")}
+
+
+def read_messages(db_path: str, after_id: int, limit: int = READ_BATCH) -> list[dict]:
+    """User and assistant rows with text, after `after_id`, oldest first."""
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        cols = _columns(con, "messages")
+        if not {"id", "session_id", "role", "content", "timestamp"} <= cols:
+            logger.warning("Session index: unexpected messages schema, skipping")
+            return []
+        where = ["m.id > ?", "m.role IN ('user', 'assistant')"]
+        if "active" in cols:
+            where.append("COALESCE(m.active, 1) = 1")
+        session_cols = _columns(con, "sessions")
+        title = "s.title" if "title" in session_cols else "NULL"
+        rows = con.execute(
+            f"""
+            SELECT m.id, m.session_id, m.role, m.content, m.timestamp, {title} AS title
+            FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+            WHERE {' AND '.join(where)}
+            ORDER BY m.id
+            LIMIT ?
+            """,
+            (after_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_SECONDS) -> list[dict]:
+    """Group rows into exchanges; mark each one closed or still open."""
+    by_session: dict[str, list[dict]] = {}
+    for row in rows:
+        by_session.setdefault(row["session_id"], []).append(row)
+
+    exchanges = []
+    for session_id, items in by_session.items():
+        current = None
+        for row in items:
+            content = (row.get("content") or "").strip()
+            if row["role"] == "user":
+                if current is not None:
+                    current["closed"] = True
+                    exchanges.append(current)
+                current = {
+                    "session_id": session_id,
+                    "title": row.get("title") or "",
+                    "user_id": row["id"],
+                    "user": content,
+                    "assistant": [],
+                    "last_id": row["id"],
+                    "last_ts": float(row["timestamp"] or 0),
+                    "closed": False,
+                }
+            elif current is not None and content:
+                current["assistant"].append(content)
+                current["last_id"] = row["id"]
+                current["last_ts"] = float(row["timestamp"] or 0)
+        if current is not None:
+            current["closed"] = now - current["last_ts"] >= settle_seconds
+            exchanges.append(current)
+    exchanges.sort(key=lambda e: e["user_id"])
+    return exchanges
+
+
+def exchange_text(exchange: dict) -> str:
+    user = _clip(redact(exchange["user"]), USER_CHARS)
+    reply = _clip(redact("\n".join(exchange["assistant"])), ASSISTANT_CHARS)
+    return f"User: {user}\nAssistant: {reply}"
+
+
+async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) -> dict:
+    """ARQ job body: index closed exchanges that are new or changed."""
+    if not SESSION_INDEX_ENABLED:
+        return {"status": "disabled"}
+    if not Path(STATE_DB_PATH).exists():
+        return {"status": "no_state_db"}
+
+    now = time.time() if now is None else now
+    state = _load_state(SESSION_INDEX_STATE)
+    rows = read_messages(STATE_DB_PATH, state["checkpoint"])
+    if not rows:
+        return {"status": "idle", "indexed": 0}
+
+    await ensure_collection(qdrant, SESSION_COLLECTION)
+    exchanges = build_exchanges(rows, now)
+    if len(rows) >= READ_BATCH:
+        # The batch may have cut the exchange at its boundary short.
+        for ex in exchanges:
+            if ex["last_id"] == rows[-1]["id"]:
+                ex["closed"] = False
+
+    indexed = skipped = 0
+    open_hashes = state["open"]
+    waiting = []  # user ids of exchanges to read again next run
+
+    for ex in exchanges:
+        key = point_id(ex["session_id"], ex["user_id"])
+        if not ex["closed"]:
+            waiting.append(ex["user_id"])
+            continue
+        if not ex["assistant"]:
+            continue  # settled without a reply (interrupted turn): nothing to index
+        text = exchange_text(ex)
+        digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+        if open_hashes.get(key) == digest:
+            skipped += 1
+            continue
+        if indexed >= MAX_EXCHANGES_PER_RUN:
+            waiting.append(ex["user_id"])
+            continue
+        dense = await get_embedding(text)
+        sparse = get_sparse_embedding(text)
+        payload = {
+            "text": text,
+            "title": ex["title"] or "(untitled session)",
+            "source": "session",
+            "session_id": ex["session_id"],
+            "user_message_id": ex["user_id"],
+            "last_message_id": ex["last_id"],
+            "timestamp": datetime.fromtimestamp(ex["last_ts"], timezone.utc).isoformat(),
+            "indexed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await qdrant.upsert(
+            collection_name=SESSION_COLLECTION,
+            points=[PointStruct(id=key, vector={"dense": dense, "sparse": sparse}, payload=payload)],
+            wait=True,
+        )
+        open_hashes[key] = digest
+        indexed += 1
+
+    # Everything below the first exchange still waiting is done; with nothing
+    # waiting, everything read is done. Exchanges above the checkpoint are read
+    # again next run and skipped by their hash when unchanged.
+    if waiting:
+        new_checkpoint = max(state["checkpoint"], min(waiting) - 1)
+    else:
+        new_checkpoint = max(state["checkpoint"], rows[-1]["id"])
+    keep = {point_id(ex["session_id"], ex["user_id"]) for ex in exchanges if ex["user_id"] > new_checkpoint}
+    state = {"checkpoint": new_checkpoint, "open": {k: v for k, v in open_hashes.items() if k in keep}}
+    _save_state(SESSION_INDEX_STATE, state)
+    logger.info(f"Session index: {indexed} indexed, {skipped} unchanged, checkpoint {new_checkpoint}")
+    return {"status": "ok", "indexed": indexed, "unchanged": skipped, "checkpoint": new_checkpoint}
