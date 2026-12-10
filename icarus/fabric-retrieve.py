@@ -188,6 +188,10 @@ try:
 except ImportError:
     from parsing import parse_entry, _strip_generated_obsidian_sections
 
+# Letters and digits in any script: "[a-z0-9]+" split "fórmula" into "f" and
+# "rmula", and those fragments matched unrelated entries.
+_WORD = r"[^\W_]+"
+
 STOP_WORDS = {"the", "a", "an", "is", "was", "are", "were", "be", "been", "being",
               "have", "has", "had", "do", "does", "did", "will", "would", "could",
               "should", "may", "might", "shall", "can", "to", "of", "in", "for",
@@ -195,6 +199,25 @@ STOP_WORDS = {"the", "a", "an", "is", "was", "are", "were", "be", "been", "being
               "it", "its", "this", "that", "and", "or", "but", "not", "no", "if",
               "then", "than", "so", "up", "out", "about", "what", "which", "who",
               "how", "when", "where", "why", "i", "me", "my", "we", "our", "you"}
+# Portuguese function words: the agent's users write in Portuguese too, and
+# "de", "que", "para" used to count as matches.
+STOP_WORDS |= {
+    "o", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das",
+    "em", "no", "na", "nos", "nas", "por", "pelo", "pela", "pelos", "pelas",
+    "para", "pra", "com", "sem", "sob", "sobre", "ao", "aos", "à", "às", "e", "ou",
+    "mas", "que", "se", "é", "foi", "ser", "são", "era", "está", "estão", "estar",
+    "ter", "tem", "têm", "há", "qual", "quais", "quem", "como", "onde", "quando",
+    "porque", "eu", "você", "voce", "ele", "ela", "eles", "elas", "nós",
+    "meu", "minha", "meus", "minhas", "seu", "sua", "seus", "suas", "isso", "isto",
+    "esse", "essa", "este", "esta", "aquele", "aquela", "já", "não", "nao", "sim",
+    "mais", "menos", "muito", "também", "só", "me", "te", "lhe", "nosso", "nossa",
+}
+
+# Relevance gate: an entry is returned only when the query's own words appear
+# in it (text, summary or tags). Recency, agent, type and project bonuses rank
+# relevant entries; they no longer make an unrelated entry relevant.
+MIN_MATCHES_SHORT = 1   # queries with up to 3 content words
+MIN_MATCHES_LONG = 2    # longer queries
 
 CODE_WORDS = {"function", "bug", "error", "build", "deploy", "test", "code", "fix",
               "commit", "merge", "api", "endpoint", "module", "class", "method",
@@ -209,8 +232,24 @@ HANDOFF_WORDS = {"handoff", "review", "reviewer", "pickup", "pending", "relay",
 
 
 def tokenize(text):
-    words = set(re.findall(r'[a-z0-9]+', text.lower()))
+    words = {w for w in re.findall(_WORD, text.lower()) if len(w) > 1}
     return words - STOP_WORDS
+
+
+def match_count(entry, query_tokens):
+    """Query words found in the entry's text, summary or tags."""
+    text = f"{entry.get('_body', '')} {entry.get('summary', '')} {entry.get('title', '') or ''}"
+    tokens = tokenize(text)
+    for t in _as_list(entry.get("tags", [])):
+        tokens |= tokenize(str(t))
+    return len(query_tokens & tokens)
+
+
+def is_relevant(entry, query_tokens):
+    if not query_tokens:
+        return False
+    needed = MIN_MATCHES_SHORT if len(query_tokens) <= 3 else MIN_MATCHES_LONG
+    return match_count(entry, query_tokens) >= needed
 
 
 def _ngrams(tokens, n):
@@ -245,10 +284,10 @@ def score_entry(entry, query_tokens, agent=None, project=None, relevant_refs=Non
     entry_tokens = tokenize(body)
     summary_tokens = tokenize(summary_lower)
     entry_type = entry.get("type", "")
-    query_text = " ".join(re.findall(r"[a-z0-9]+", " ".join(sorted(query_tokens))))
-    body_text = " ".join(re.findall(r"[a-z0-9]+", body))
-    query_seq = re.findall(r"[a-z0-9]+", query_text)
-    body_seq = re.findall(r"[a-z0-9]+", body)
+    query_text = " ".join(re.findall(_WORD, " ".join(sorted(query_tokens))))
+    body_text = " ".join(re.findall(_WORD, body))
+    query_seq = re.findall(_WORD, query_text)
+    body_seq = re.findall(_WORD, body)
 
     score = 0.0
 
@@ -261,7 +300,7 @@ def score_entry(entry, query_tokens, agent=None, project=None, relevant_refs=Non
     score += summary_hits * 3
 
     # 1b. Exact phrase and n-gram matches beat loose token overlap.
-    raw_query = " ".join(re.findall(r"[a-z0-9]+", entry.get("_query", "")))
+    raw_query = " ".join(re.findall(_WORD, entry.get("_query", "")))
     if raw_query and raw_query in body_text:
         score += 18
     if query_seq:
@@ -276,7 +315,7 @@ def score_entry(entry, query_tokens, agent=None, project=None, relevant_refs=Non
     entry_tags = _as_list(entry.get("tags", []))
     tag_tokens = set()
     for t in entry_tags:
-        tag_tokens.update(re.findall(r'[a-z0-9]+', str(t).lower()))
+        tag_tokens.update(re.findall(_WORD, str(t).lower()))
     tag_hits = len(query_tokens & tag_tokens)
     score += tag_hits * 4
 
@@ -433,7 +472,7 @@ def retrieve(query, max_results=5, max_tokens=2000, agent=None, project=None):
         return []
 
     query_tokens = tokenize(query)
-    query_words = re.findall(r"[a-z0-9]+", query.lower())
+    query_words = re.findall(_WORD, query.lower())
     normalized_query = " ".join(query_words)
     for e in entries:
         e["_query"] = normalized_query
@@ -460,8 +499,8 @@ def retrieve(query, max_results=5, max_tokens=2000, agent=None, project=None):
         scored = [(score_entry(e, query_tokens, agent, project, top_refs), e) for e in entries]
         scored.sort(key=lambda x: x[0], reverse=True)
 
-    # Filter zero scores
-    scored = [(s, e) for s, e in scored if s > 0]
+    # Keep only entries that share the query's words (see is_relevant).
+    scored = [(s, e) for s, e in scored if s > 0 and is_relevant(e, query_tokens)]
 
     # Deduplicate
     deduped_entries = deduplicate([e for _, e in scored])

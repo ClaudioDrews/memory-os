@@ -709,12 +709,18 @@ def _load_retriever():
 
 
 def recall(query, max_results=5, agent=None, project=None):
-    """Smart ranked retrieval. Falls back to read_recent."""
+    """Ranked retrieval of entries relevant to `query`.
+
+    Returns [] when the retriever is unavailable or fails: recent entries are
+    not relevant to a question just because they are recent, and the hook
+    injects these results as "relevant to your request".
+    """
     global _retriever
     if _retriever is None:
         _retriever = _load_retriever()
     if _retriever is None:
-        return read_recent(agent, max_results)
+        logger.warning("icarus: Fabric retriever unavailable; no Fabric recall this turn")
+        return []
 
     _retriever.FABRIC_DIR = FABRIC_DIR
     try:
@@ -728,8 +734,8 @@ def recall(query, max_results=5, agent=None, project=None):
                 break
         return out
     except Exception as exc:
-        logger.debug("icarus: retrieval error: %s", exc)
-        return read_recent(agent, max_results)
+        logger.warning("icarus: Fabric retrieval error: %s", exc)
+        return []
 
 
 # ── Training ─────────────────────────────────────────────
