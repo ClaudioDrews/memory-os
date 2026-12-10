@@ -328,15 +328,17 @@ core functionality.
 ### 8. Maintenance Scripts
 
 The `scripts/` directory in this repository contains the maintenance tools
-that keep the memory stack healthy. Copy them to a location of your choice
-(e.g. `~/memory-os-scripts/`) and schedule them.
+that keep the memory stack healthy. `setup.sh` schedules three of them in the
+user's crontab (marked "installed" below); the others are optional and are
+scheduled by hand. The worker indexes past conversations by itself every
+10 minutes (see "Conversation index" below), so that needs no schedule.
 
 | Script | Schedule | Purpose |
 |---|---|---|
-| `wiki_continuous_ingest.py` | Hourly | Detects new/modified .md files and enqueues them to the ARQ worker |
-| `decay_scanner.py` | Weekly (Sun 3am) | Archives low-importance chunks based on age and importance_score |
+| `wiki_continuous_ingest.py` | Hourly (installed) | Detects new/modified .md files and enqueues them to the ARQ worker |
+| `decay_scanner.py` | Weekly, Sun 03:00 (installed) | Archives stale AI-generated chunks (reflections) by age and importance_score; recall skips archived chunks, and every recall resets a chunk's age. Vault files are human-written and exempt |
 | `dlq_manager.py` | Every 6 hours | Reads, classifies, and reports dead letter queue failures |
-| `semantic_dedup.py` | Monthly (1st Sun) | Scans for near-duplicate vectors (cosine > 0.92) |
+| `semantic_dedup.py` | Monthly, day 1 04:00 (installed) | Reports near-duplicate pairs (cosine > 0.92) that slipped past the merge at write time; deletes nothing |
 | `backfill_decay_metadata.py` | One-shot / on-demand | Populates missing metadata (created_at, importance_score) for decay scanner |
 | `pre_validator.py` | On-demand | Semantic linter — queries knowledge_base before I/O actions |
 | `reflection_trigger.py` | Every 5 min | Triggers micro_reflection when ARQ worker is idle |
@@ -345,7 +347,20 @@ that keep the memory stack healthy. Copy them to a location of your choice
 | `wiki-raw-ingest-monitor.py` | Twice/week (Mon/Thu 3am) | Detects new or drifted files in `raw/` vs FTS5 index |
 | `maas-heartbeat.py` | Every 6 hours | Health-check ping against Qdrant, Redis, and ARQ queue depth |
 
-**Using Hermes cron (recommended):**
+**Conversation index.** The worker reads `state.db` read-only every 10 minutes
+(and when it starts), groups each user message with the replies that follow
+it, redacts common secret formats and stores each exchange with dense and BM25
+vectors in the Qdrant collection `<COLLECTION_NAME>_sessions`. Icarus searches
+it with the query's embedding and injects matches as `[sessions]` lines marked
+`semantic`, next to the keyword (FTS5) matches. An exchange is indexed once a
+newer message follows it or 10 minutes after its last reply. Settings, in the
+Compose env: `SESSION_INDEX_ENABLED` (1; 0 turns it off),
+`SESSION_INDEX_SETTLE_SECONDS` (600), `SESSION_INDEX_MAX_PER_RUN` (200). In
+the profile `.env`: `SESSION_SCORE_THRESHOLD` (0.6, the cosine an exchange
+needs to be injected). Each exchange costs one embedding call on the configured
+endpoint: free with a local endpoint, billed with OpenRouter.
+
+**Scheduling the optional scripts with Hermes cron:**
 
 ```bash
 hermes cron create \
@@ -473,7 +488,7 @@ docker compose -f docker/docker-compose.yml --env-file ~/.hermes/memory-os-compo
 ```bash
 docker compose -f docker/docker-compose.yml --env-file ~/.hermes/memory-os-compose.env -p memory-os-default down
 rm -rf ~/.hermes/plugins/icarus ~/.hermes/scripts/context_enhancer.py
-crontab -l | grep -v -e "memory-os wiki watcher" -e "wiki_continuous_ingest.py" | crontab -
+crontab -l | grep -v -e "# memory-os " -e "wiki_continuous_ingest.py" -e "decay_scanner.py" -e "semantic_dedup.py" | crontab -
 ```
 
 `setup.sh` also changed three files of the agent's own configuration. They do
@@ -491,9 +506,14 @@ no harm once the plugin is gone, but a clean removal undoes them by hand:
   each only if it was not already there. Check before deleting a line: a key
   such as `OPENROUTER_API_KEY` may be one Hermes itself uses.
 - `~/.hermes/memory-os-compose.env`: the Compose environment; delete it.
+- The fact provider: when no other memory provider was active, the installer
+  installed Hermes' `holographic` provider and selected it. To go back to
+  built-in memory only: `hermes memory off` (its facts stay in
+  `memory_store.db`), and `hermes plugins remove holographic` to remove it.
 
-The cron removal matches **both** lines the installer writes: the marker comment
-and the scheduled command. Matching only the marker left the hourly watcher
+The cron removal matches **both** kinds of line the installer writes (three
+jobs since v0.4.0: wiki watcher, decay scanner, dedup report): the marker
+comments and the scheduled commands. Matching only the marker left the hourly watcher
 running against a removed stack, and a later reinstall added a second copy of
 the same entry (verified on the acceptance VM: four identical watcher lines
 after one install, one deactivation and one reinstall).
@@ -507,11 +527,13 @@ rm -rf ~/.hermes/vault            # wiki + fabric
 rm -f  ~/.hermes/state.db ~/.hermes/memory_store.db
 rm -f  ~/.hermes/icarus-capture.sqlite3   # capture ledger + daily budget
 rm -f  ~/.hermes/wiki_ingest_state.json ~/.hermes/wiki_ingest_failures.json
+rm -f  ~/.hermes/memory-os-session-index.json   # conversation index checkpoint
 ```
 
 Those databases also hold the host agent's own session history and facts, so
 delete them only if you really mean it. Qdrant vectors live in the named volume
-`memory-os-default_qdrant_data`, removed by `down -v`.
+`memory-os-default_qdrant_data`, removed by `down -v`: the wiki collection and
+`<collection>_sessions`, the semantic index of past conversations.
 
 `icarus-capture.sqlite3` is what Icarus uses to remember which turns it already
 captured and how much of today's automatic budget is spent. Leaving it behind
