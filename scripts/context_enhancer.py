@@ -407,6 +407,40 @@ print(json.dumps({"indices": sparse.indices.tolist(), "values": sparse.values.to
 # must not return them, or archiving would change nothing.
 NOT_ARCHIVED = {"must_not": [{"key": "archived", "match": {"value": True}}]}
 
+# Qdrant answers a query whose vector size differs from the collection's with
+# HTTP 400 and a message such as "Vector dimension error: expected dim: 1024,
+# got 4096".
+_DIMENSION_ERROR = re.compile(r"dimension|expected\s+dim", re.IGNORECASE)
+
+
+def _warn_dimension_mismatch(resp, collection: str) -> None:
+    """Explain, in one line, a Qdrant 400 caused by the vector size.
+
+    Switching EMBEDDING_MODEL/EMBEDDING_DIMS without re-indexing makes every
+    query fail this way, and retrieval then degrades to lexical search in
+    silence. Retrieval stays fail-open: this only says what happened and what
+    to do about it.
+    """
+    try:
+        if getattr(resp, "status_code", None) != 400:
+            return
+        try:
+            message = resp.json()["status"]["error"]
+        except Exception:
+            message = getattr(resp, "text", "")
+        message = " ".join(str(message).split())
+        if not _DIMENSION_ERROR.search(message):
+            return
+        print(
+            f"[CE-WARNING] Qdrant collection '{collection}' rejected the query ({message[:200]}): "
+            f"EMBEDDING_MODEL={EMBEDDING_MODEL} with EMBEDDING_DIMS={EMBEDDING_DIMS} does not match "
+            f"the vector size it was built with. Re-index '{collection}' with the new model, or point "
+            f"EMBEDDING_MODEL/EMBEDDING_DIMS back at the model it was built with.",
+            file=sys.stderr,
+        )
+    except Exception:
+        pass  # a diagnostic must never break retrieval
+
 
 def search_knowledge_base(
     dense_vector: List[float],
@@ -451,6 +485,7 @@ def search_knowledge_base(
                 },
                 timeout=REQUEST_TIMEOUT,
             )
+        _warn_dimension_mismatch(resp, COLLECTION)
         resp.raise_for_status()
         data = resp.json()
         results = []
@@ -516,6 +551,7 @@ def search_sessions_semantic(
         )
         if resp.status_code == 404:
             return []  # nothing indexed yet
+        _warn_dimension_mismatch(resp, SESSION_COLLECTION)
         resp.raise_for_status()
         raw = resp.json().get("result", {})
         points = raw if isinstance(raw, list) else raw.get("points", [])
@@ -810,6 +846,7 @@ def search_with_fallback(
             )
             fallback_level = "dense-only"
 
+        _warn_dimension_mismatch(resp, COLLECTION)
         resp.raise_for_status()
         qdrant_latency_ms = (time.perf_counter() - t_q0) * 1000
         data = resp.json()
