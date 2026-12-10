@@ -602,11 +602,48 @@ install_cron() {  # <marker name> <schedule> <script and args> <log name> <label
     local marker="# memory-os $1"
     [ -n "${PROFILE_NAME}" ] && marker="${marker} (${PROFILE_NAME})"
     local entry="$2 cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" python3 scripts/$3 >> \"${HERMES_HOME}/logs/$4\" 2>&1"
-    if crontab -l 2>/dev/null | grep -qxF "${marker}"; then
+    # The marker and the entry under it are replaced on every run: a changed
+    # schedule, a moved repository, an edited entry or a deleted one used to
+    # stay in the crontab for ever behind "already installed". Only a line
+    # that still runs this job's script is dropped - a comment, a blank line
+    # or somebody else's job under the marker is left alone.
+    local current kept="" line drop=0 found=0 same=0
+    # The trailing "x" stops command substitution from stripping the tab's
+    # final newlines, so blank lines at the end survive as well.
+    current="$(crontab -l 2>/dev/null || true; printf x)"
+    current="${current%x}"
+    if [ -n "${current}" ]; then
+        while IFS= read -r line || [ -n "${line}" ]; do
+            if [ "${drop}" -eq 1 ]; then
+                drop=0
+                case "${line}" in
+                    "#"*|"") ;;                    # not an entry
+                    *"$3"*)                         # this job's entry
+                        if [ "${line}" = "${entry}" ]; then same=1; fi
+                        continue ;;
+                    *) ;;                           # somebody else's line
+                esac
+            fi
+            if [ "${line}" = "${marker}" ]; then
+                found=$((found + 1))
+                drop=1
+                continue
+            fi
+            kept+="${line}"$'\n'
+        done < <(printf '%s' "${current}")
+    fi
+    if [ "${found}" -eq 1 ] && [ "${same}" -eq 1 ]; then
         ok "$5 cron already installed"
-    else
-        (crontab -l 2>/dev/null || true; echo "${marker}"; echo "${entry}") | crontab -
+        return 0
+    fi
+    {
+        if [ -n "${kept}" ]; then printf '%s' "${kept}"; fi
+        printf '%s\n%s\n' "${marker}" "${entry}"
+    } | crontab -
+    if [ "${found}" -eq 0 ]; then
         ok "$5 cron installed"
+    else
+        ok "$5 cron updated"
     fi
 }
 
