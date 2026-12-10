@@ -5,7 +5,7 @@
 > **Your agent finally stops forgetting.**  \
 > Permanent memory. Local memory infrastructure. API-provider agnostic. Surgically token-efficient.
 
-Seven memory layers. Automatic, intelligent context injection. Structured facts with trust scoring. A self-curating wiki pipeline. Semantic search across **every conversation you've ever had**.
+Seven memory layers. Automatic, intelligent context injection. Structured facts with trust scoring. A self-curating wiki pipeline. Semantic search across **every conversation you've had with it**.
 
 Memory OS turns Hermes Agent into a real long-term collaborator — one that remembers your projects, your decisions, your reasoning, and brings exactly the right context back at exactly the right moment. Like talking to a colleague who was there for every session.
 
@@ -91,16 +91,18 @@ Compatible with any LLM provider Hermes supports — OpenRouter, OpenAI, Anthrop
 ┌──────────────────────────────────────────────────────────────────┐
 │  LAYER 1 · WORKSPACE                                              │
 │  MEMORY.md · USER.md · CREATIVE.md                               │
-│  → Injected into the system prompt every single turn             │
+│  → MEMORY.md + USER.md in the system prompt (Hermes)              │
+│  → CREATIVE.md added on each session's first turn (Icarus)        │
 ├──────────────────────────────────────────────────────────────────┤
 │  LAYER 2 · SESSIONS                                               │
-│  state.db (SQLite + FTS5)                                         │
-│  → Full-text search across your entire conversation history       │
+│  state.db (SQLite + FTS5) + Qdrant conversation index             │
+│  → Keyword and semantic search across your conversations          │
 ├──────────────────────────────────────────────────────────────────┤
 │  LAYER 3 · STRUCTURED FACTS                                       │
 │  memory_store.db (SQLite + HRR + FTS5 + trust scoring)            │
-│  → Durable facts with entity resolution and an automatic          │
-│    feedback loop that trains trust scores over time               │
+│  → Hermes' holographic provider, installed by setup.sh            │
+│  → Durable facts with entity resolution; trust moves with         │
+│    helpful/unhelpful feedback, low-trust facts stay out           │
 ├──────────────────────────────────────────────────────────────────┤
 │  LAYER 4 · FABRIC (CROSS-SESSION)                                 │
 │  Icarus Plugin (heavily forked)                                   │
@@ -108,12 +110,14 @@ Compatible with any LLM provider Hermes supports — OpenRouter, OpenAI, Anthrop
 │  → 16 tools: fabric_recall, fabric_write, fabric_brief, etc.      │
 ├──────────────────────────────────────────────────────────────────┤
 │  LAYER 5 · VECTOR DATABASE                                        │
-│  Qdrant (4096d Cosine + BM25 sparse)                              │
+│  Qdrant (dense cosine, 4096d default + BM25 sparse)               │
 │  → 4-level fallback: hybrid → dense → lexical → SQLite            │
-│  → Weekly decay scanner + semantic dedup (cosine >0.92 → merge)  │
+│  → Weekly decay scanner (scheduled by setup.sh)                   │
+│  → Near-duplicates merged at write time (cosine > 0.92)           │
 ├──────────────────────────────────────────────────────────────────┤
 │  LAYER 6 · LLM WIKI                                               │
-│  Auto-curated vault: concepts/ · entities/ · comparisons/         │
+│  Vault: concepts/ · entities/ · comparisons/                      │
+│  → Curated by the separate Vault Curator (optional)               │
 │  → Continuously ingested into Qdrant via wiki-continuous-ingest   │
 ├──────────────────────────────────────────────────────────────────┤
 │  ⚡ LAYER 7 · GROUND TRUTH HIERARCHY (identity layer)              │
@@ -156,8 +160,8 @@ The result: **memory-zero behavior** despite perfect injection. Every rediscover
 | Aspect | Stock Hermes | Memory OS |
 |---|---|---|
 | Workspace memory | MEMORY.md + USER.md | + CREATIVE.md + intelligent injection |
-| Session memory | Basic state.db | + FTS5 full-text search + session injection |
-| Structured facts | Not present | Fact store + trust scoring + feedback loop |
+| Session memory | state.db + FTS5 keyword search (`session_search`) | + semantic search over past conversations + automatic injection |
+| Structured facts | Optional provider (holographic), off by default | Installed and selected by setup.sh, wired into recall, gated by trust |
 | Cross-session recall | Limited | Fabric fork + multi-source injection |
 | Vector search | Not present | Qdrant hybrid + 4-level fallback cascade |
 | Cleanup and deduplication | Not present | Decay scanner + semantic dedup + archival |
@@ -170,18 +174,27 @@ The result: **memory-zero behavior** despite perfect injection. Every rediscover
 
 ## Why not mem0, Zep, Letta, or other providers?
 
-Because almost every modern memory solution is **cloud-first**. If you want real, private memory infrastructure running on your own machine — with no cloud memory subscription, full provider flexibility, and no data leaving your local stack — none of them deliver what Memory OS delivers.
+They are good memory systems, and most can run locally: mem0's open-source
+library works with Ollama and Qdrant and is also a Hermes memory provider,
+Letta runs locally with Ollama, and Zep's local option is now its open-source
+Graphiti library (Zep Community Edition is deprecated). What Memory OS adds is
+the combination, built for Hermes: several memory sources recalled together on
+every turn, each gated by relevance, plus a curated wiki, decay, and the
+Ground Truth rules that make the agent use what was recalled.
 
-| | Memory OS | mem0 | Zep | Letta |
+| | Memory OS | mem0 (open source) | Zep / Graphiti | Letta |
 |---|---|---|---|---|
-| Local memory infrastructure | ✓ | ✗ | ✗ | ✗ |
-| No memory subscription | ✓ | ✗ | ✗ | ✗ |
-| Provider agnostic (OpenRouter, Ollama…) | ✓ | Partial | Partial | Partial |
-| Hermes-native | ✓ | ✗ | ✗ | ✗ |
-| Structured facts + trust scores | ✓ | Partial | ✗ | ✗ |
-| Self-curating wiki | ✓ | ✗ | ✗ | ✗ |
-| Intelligent decay + archival | ✓ | ✗ | ✗ | ✗ |
+| Runs fully on your machine | ✓ | ✓ | ✓ (Graphiti) | ✓ |
+| No memory subscription | ✓ | ✓ | ✓ (Graphiti) | ✓ |
+| Hermes memory provider | Plugin (Icarus) + holographic provider | ✓ | ✗ | ✗ |
+| Recalls conversations, facts, notes and a wiki together | ✓ | ✗ | ✗ | ✗ |
+| Self-curating wiki | ✓ (with Vault Curator) | ✗ | ✗ | ✗ |
+| Decay + archival of generated memory | ✓ | ✗ | ✗ | ✗ |
 | **Ground Truth hierarchy** | **✓** | **✗** | **✗** | **✗** |
+
+Sources, checked in December 2026: [mem0 self-hosted MCP](https://pypi.org/project/mem0-open-mcp/),
+[Letta self-hosting](https://docs.letta.com/self-hosting),
+[Zep CE deprecation](https://help.getzep.com/ce-deprecation-notice), [Graphiti](https://github.com/getzep/graphiti).
 
 ---
 
