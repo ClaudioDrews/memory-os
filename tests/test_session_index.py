@@ -416,6 +416,67 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
                          {"title": "segredo OPENROUTER_API_KEY=[REDACTED]"})
         self.assertEqual(self.qdrant.set_payload.await_args.kwargs["points"], [point.id])
 
+    async def test_edited_reply_is_reindexed(self):
+        make_state_db(self.db, [
+            ("s1", "user", "pergunta", NOW - 3000),
+            ("s1", "assistant", "VERSAO1", NOW - 2990),
+        ])
+        first = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(first["indexed"], 1)
+        self.assertIn("VERSAO1", self.upserted()[0].payload["text"])
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE messages SET content = 'VERSAO2' WHERE id = 2")
+        con.commit()
+        con.close()
+        second = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(second["status"], "idle")
+        self.assertEqual(second["reindexed"], 1)
+        point = self.upserted()[-1]
+        self.assertEqual(point.id, si.point_id("s1", 1))
+        self.assertIn("VERSAO2", point.payload["text"])
+        self.assertNotIn("VERSAO1", point.payload["text"])
+        third = await si.index_sessions(self.qdrant, now=NOW + 120)
+        self.assertEqual(third["reindexed"], 0)
+        self.assertEqual(self.embed.await_count, 2)
+
+    async def test_only_the_most_recent_exchanges_are_rechecked(self):
+        rows = []
+        for i in range(4):
+            rows += [("s1", "user", f"q{i}", NOW - 9000 + i * 10),
+                     ("s1", "assistant", f"a{i}", NOW - 8995 + i * 10)]
+        make_state_db(self.db, rows)
+        with patch.object(si, "RECHECK_MAX", 2):
+            first = await si.index_sessions(self.qdrant, now=NOW)
+            self.assertEqual(first["indexed"], 4)
+            con = sqlite3.connect(self.db)
+            con.execute("UPDATE messages SET content = 'EDITADA' WHERE role = 'assistant'")
+            con.commit()
+            con.close()
+            second = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(second["reindexed"], 2)  # only the last two exchanges
+        texts = [p.payload["text"] for p in self.upserted()[4:]]
+        self.assertEqual(len(texts), 2)
+        self.assertTrue(all("EDITADA" in t for t in texts))
+        self.assertTrue(all("a0" not in t and "a1" not in t for t in texts))
+
+    async def test_exchange_that_lost_its_reply_is_removed(self):
+        make_state_db(self.db, [
+            ("s1", "user", "pergunta", NOW - 3000),
+            ("s1", "assistant", "resposta", NOW - 2990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        point = self.upserted()[0]
+        con = sqlite3.connect(self.db)
+        con.execute("DELETE FROM messages WHERE id = 2")
+        con.commit()
+        con.close()
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["status"], "idle")
+        self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"], [point.id])
+        self.qdrant.delete.reset_mock()
+        await si.index_sessions(self.qdrant, now=NOW + 120)
+        self.qdrant.delete.assert_not_called()
+
 
 class RecallTests(unittest.TestCase):
     def test_semantic_hits_come_first_one_per_session(self):

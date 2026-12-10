@@ -21,6 +21,8 @@ searches that collection at recall time.
 - Progress lives in a small JSON state file next to state.db: the id below
   which every exchange is indexed, plus the content hash of each exchange
   indexed above it, so an unchanged exchange is never embedded twice.
+- The most recently indexed exchanges are read again each run, so a reply
+  edited after its exchange was indexed replaces the stale point.
 - Tool messages, tool-call-only assistant turns and inactive (compacted or
   deleted) rows are skipped.
 - Points of a conversation that left state.db (deleted, rewound, hidden or
@@ -60,6 +62,9 @@ MAX_EXCHANGES_PER_RUN = int(os.environ.get("SESSION_INDEX_MAX_PER_RUN", "200"))
 # still arrive (a turn that outlasts the settle window). The checkpoint waits
 # this long for it before giving the exchange up.
 ORPHAN_TTL_SECONDS = int(os.environ.get("SESSION_INDEX_ORPHAN_TTL_SECONDS", "604800"))
+# How many of the most recently indexed exchanges are read again each run, to
+# notice an edit made after they were indexed.
+RECHECK_MAX = int(os.environ.get("SESSION_INDEX_RECHECK_MAX", "500"))
 READ_BATCH = 2000
 PRUNE_PAGE = 500
 _PRUNE_CHUNK = 400  # ids per IN (...) clause, under SQLite's variable limit
@@ -132,9 +137,13 @@ def point_id(session_id: str, user_message_id: int) -> str:
 def _load_state(path: str) -> dict:
     try:
         data = json.loads(Path(path).read_text())
-        return {"checkpoint": int(data.get("checkpoint", 0)), "open": dict(data.get("open", {}))}
+        return {
+            "checkpoint": int(data.get("checkpoint", 0)),
+            "open": dict(data.get("open", {})),
+            "recent": dict(data.get("recent", {})),
+        }
     except (OSError, ValueError, TypeError):
-        return {"checkpoint": 0, "open": {}}
+        return {"checkpoint": 0, "open": {}, "recent": {}}
 
 
 def _save_state(path: str, state: dict) -> None:
@@ -227,6 +236,40 @@ def sessions_continuing_after(db_path: str, last_id: int) -> set[str]:
         con.close()
 
 
+def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int) -> list[dict] | None:
+    """The rows of one exchange, read again to notice an edit.
+
+    The question and every active reply before the next question of the
+    session, in the shape read_messages returns. None when the question itself
+    is gone (prune_stale_points removes its point).
+    """
+    cols = _columns(con, "messages")
+    session_cols = _columns(con, "sessions")
+    join, _visible = _session_join(session_cols)
+    title = "s.title" if join and "title" in session_cols else "NULL"
+    active = "AND COALESCE(m.active, 1) = 1" if "active" in cols else ""
+    select = f"SELECT m.id, m.session_id, m.role, m.content, m.timestamp, {title} AS title FROM messages m {join}"
+    question = con.execute(
+        f"{select} WHERE m.id = ? AND m.session_id = ? AND m.role = 'user' {active}",
+        (user_id, session_id),
+    ).fetchone()
+    if question is None:
+        return None
+    nxt = con.execute(
+        f"""SELECT MIN(m.id) FROM messages m
+            WHERE m.session_id = ? AND m.role = 'user' AND m.id > ? {active}""",
+        (session_id, user_id),
+    ).fetchone()[0]
+    replies = con.execute(
+        f"""{select}
+            WHERE m.session_id = ? AND m.role = 'assistant' AND m.id > ? {active}
+              AND (? IS NULL OR m.id < ?)
+            ORDER BY m.id""",
+        (session_id, user_id, nxt, nxt),
+    ).fetchall()
+    return [dict(question), *(dict(r) for r in replies)]
+
+
 def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_SECONDS) -> list[dict]:
     """Group rows into exchanges; mark each one closed or still open."""
     by_session: dict[str, list[dict]] = {}
@@ -275,6 +318,30 @@ def exchange_text(exchange: dict) -> str:
     user = _clip(redact(exchange["user"]), USER_CHARS)
     reply = _clip(redact("\n".join(exchange["assistant"])), ASSISTANT_CHARS)
     return f"User: {user}\nAssistant: {reply}"
+
+
+def _payload(exchange: dict, text: str) -> dict:
+    return {
+        "text": text,
+        "title": redact(exchange["title"] or "") or "(untitled session)",
+        "source": "session",
+        "session_id": exchange["session_id"],
+        "user_message_id": exchange["user_id"],
+        "last_message_id": exchange["last_id"],
+        "timestamp": datetime.fromtimestamp(exchange["last_ts"], timezone.utc).isoformat(),
+        "indexed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _index_exchange(qdrant: AsyncQdrantClient, key: str, exchange: dict, text: str) -> None:
+    """Embed one exchange and upsert its point."""
+    dense = await get_embedding(text)
+    sparse = get_sparse_embedding(text)
+    await qdrant.upsert(
+        collection_name=SESSION_COLLECTION,
+        points=[PointStruct(id=key, vector={"dense": dense, "sparse": sparse}, payload=_payload(exchange, text))],
+        wait=True,
+    )
 
 
 async def _prune_page(qdrant: AsyncQdrantClient, con: sqlite3.Connection, points: list,
@@ -360,6 +427,50 @@ async def prune_stale_points(qdrant: AsyncQdrantClient, db_path: str) -> int:
         con.close()
 
 
+async def recheck_recent_exchanges(qdrant: AsyncQdrantClient, state: dict, now: float) -> tuple[int, int]:
+    """Re-index the recently indexed exchanges whose rows changed since.
+
+    The checkpoint only moves forward, so a reply edited after its exchange
+    was indexed is never read again. The most recent exchanges (RECHECK_MAX)
+    are read again each run: an edited one is embedded and upserted again,
+    one that lost every reply is removed. Returns (reindexed, removed).
+    """
+    recent = state["recent"]
+    if not recent:
+        return 0, 0
+    reindexed = removed = 0
+    con = sqlite3.connect(f"file:{STATE_DB_PATH}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        for key, entry in list(recent.items()):
+            if not (isinstance(entry, dict) and isinstance(entry.get("user_id"), int)
+                    and isinstance(entry.get("session_id"), str) and isinstance(entry.get("digest"), str)):
+                recent.pop(key)
+                continue
+            rows = read_exchange_rows(con, entry["session_id"], entry["user_id"])
+            if rows is None:
+                continue  # the question is gone: prune_stale_points removes the point
+            exchange = build_exchanges(rows, now, settle_seconds=0)[0]
+            if not exchange["assistant"]:
+                await qdrant.delete(collection_name=SESSION_COLLECTION, points_selector=[key], wait=True)
+                recent.pop(key)
+                removed += 1
+                continue
+            text = exchange_text(exchange)
+            digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+            if digest == entry["digest"]:
+                continue
+            if reindexed >= MAX_EXCHANGES_PER_RUN:
+                break  # the rest waits for the next run
+            await _index_exchange(qdrant, key, exchange, text)
+            entry["digest"] = digest
+            state["open"][key] = digest
+            reindexed += 1
+    finally:
+        con.close()
+    return reindexed, removed
+
+
 async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) -> dict:
     """ARQ job body: index closed exchanges that are new or changed."""
     if not SESSION_INDEX_ENABLED:
@@ -371,9 +482,11 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
     state = _load_state(SESSION_INDEX_STATE)
     await ensure_collection(qdrant, SESSION_COLLECTION)
     pruned = await prune_stale_points(qdrant, STATE_DB_PATH)
+    reindexed, _removed = await recheck_recent_exchanges(qdrant, state, now)
     rows = read_messages(STATE_DB_PATH, state["checkpoint"], READ_BATCH)
     if not rows:
-        return {"status": "idle", "indexed": 0, "pruned": pruned}
+        _save_state(SESSION_INDEX_STATE, state)
+        return {"status": "idle", "indexed": 0, "reindexed": reindexed, "pruned": pruned}
 
     exchanges = build_exchanges(rows, now)
     if len(rows) >= READ_BATCH:
@@ -391,6 +504,7 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
 
     indexed = skipped = 0
     open_hashes = state["open"]
+    recent = state["recent"]
     waiting = []  # user ids of exchanges to read again next run
 
     for ex in exchanges:
@@ -410,27 +524,12 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
         if open_hashes.get(key) == digest:
             skipped += 1
             continue
-        if indexed >= MAX_EXCHANGES_PER_RUN:
+        if indexed + reindexed >= MAX_EXCHANGES_PER_RUN:
             waiting.append(ex["user_id"])
             continue
-        dense = await get_embedding(text)
-        sparse = get_sparse_embedding(text)
-        payload = {
-            "text": text,
-            "title": redact(ex["title"] or "") or "(untitled session)",
-            "source": "session",
-            "session_id": ex["session_id"],
-            "user_message_id": ex["user_id"],
-            "last_message_id": ex["last_id"],
-            "timestamp": datetime.fromtimestamp(ex["last_ts"], timezone.utc).isoformat(),
-            "indexed_at": datetime.now(timezone.utc).isoformat(),
-        }
-        await qdrant.upsert(
-            collection_name=SESSION_COLLECTION,
-            points=[PointStruct(id=key, vector={"dense": dense, "sparse": sparse}, payload=payload)],
-            wait=True,
-        )
+        await _index_exchange(qdrant, key, ex, text)
         open_hashes[key] = digest
+        recent[key] = {"digest": digest, "session_id": ex["session_id"], "user_id": ex["user_id"]}
         indexed += 1
 
     # Everything below the first exchange still waiting is done; with nothing
@@ -441,9 +540,24 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
     else:
         new_checkpoint = max(state["checkpoint"], rows[-1]["id"])
     keep = {point_id(ex["session_id"], ex["user_id"]) for ex in exchanges if ex["user_id"] > new_checkpoint}
-    state = {"checkpoint": new_checkpoint, "open": {k: v for k, v in open_hashes.items() if k in keep}}
+    if len(recent) > RECHECK_MAX:
+        newest = sorted(recent, key=lambda k: recent[k]["user_id"])[-RECHECK_MAX:]
+        recent = {k: recent[k] for k in newest}
+    state = {
+        "checkpoint": new_checkpoint,
+        "open": {k: v for k, v in open_hashes.items() if k in keep},
+        "recent": recent,
+    }
     _save_state(SESSION_INDEX_STATE, state)
     logger.info(
-        f"Session index: {indexed} indexed, {skipped} unchanged, {pruned} pruned, checkpoint {new_checkpoint}"
+        f"Session index: {indexed} indexed, {reindexed} reindexed, {skipped} unchanged, "
+        f"{pruned} pruned, checkpoint {new_checkpoint}"
     )
-    return {"status": "ok", "indexed": indexed, "unchanged": skipped, "pruned": pruned, "checkpoint": new_checkpoint}
+    return {
+        "status": "ok",
+        "indexed": indexed,
+        "reindexed": reindexed,
+        "unchanged": skipped,
+        "pruned": pruned,
+        "checkpoint": new_checkpoint,
+    }
