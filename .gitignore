@@ -7,10 +7,19 @@ __pycache__/
 # Environment
 .env
 .env.local
+worker.env
 
 # Docker
 docker/qdrant_data/
 docker/redis_data/
+
+# Native install (binaries + live state — never commit)
+bin/
+qdrant-storage/
+redis/
+redis-data/
+redis-conf/
+.qdrant-initialized
 
 # IDEs
 .vscode/
@@ -25,3 +34,8 @@ Thumbs.db
 scripts/test_collapse_live.py
 AGENTS.md
 docker/docker-compose-monitored.yml
+
+# Local verification, staging and private ingestion manifests
+.venv/
+native-staging/
+scripts/_retry_targets.json

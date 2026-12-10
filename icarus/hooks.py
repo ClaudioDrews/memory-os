@@ -1,9 +1,12 @@
 """Lifecycle hooks — memory capture, decision detection, creative tracking."""
 
 import json
+import importlib
+import importlib.util
 import logging
 import os
 import re
+import sys
 import urllib.request
 import urllib.error
 from datetime import datetime
@@ -11,6 +14,24 @@ from pathlib import Path
 
 from . import state
 from . import collapse as _collapse
+
+# ── Memory OS host-scripts import path ──────────────────────────────────────
+# ``_search_qdrant`` below uses ``from scripts.context_enhancer import ...``.
+# That import needs the Memory OS repository root on sys.path. When Hermes
+# loads this plugin the root is NOT added automatically, the import raises
+# ModuleNotFoundError, and the failure is swallowed by the fail-open handler —
+# so no [qdrant] block is ever injected. Set MEMORY_OS_ROOT to override; the
+# default derivation works when hooks.py sits inside the repository
+# (<root>/icarus/hooks.py) and is skipped otherwise.
+import sys as _sys
+
+_MEMORY_OS_ROOT = os.environ.get("MEMORY_OS_ROOT", "").strip()
+if not _MEMORY_OS_ROOT:
+    _candidate = Path(__file__).resolve().parent.parent
+    if (_candidate / "scripts" / "context_enhancer.py").exists():
+        _MEMORY_OS_ROOT = str(_candidate)
+if _MEMORY_OS_ROOT and _MEMORY_OS_ROOT not in _sys.path:
+    _sys.path.insert(0, _MEMORY_OS_ROOT)
 
 # ── LLM extraction key ──
 _OPENROUTER_KEY = (
@@ -30,7 +51,16 @@ _ICARUS_ENDPOINT = os.environ.get("ICARUS_ENDPOINT", "").strip().rstrip("/")
 _ICARUS_API_KEY_ENV = os.environ.get("ICARUS_API_KEY_ENV", "").strip()
 
 _EXTRACTION_MODEL = os.environ.get("ICARUS_EXTRACTION_MODEL", "deepseek/deepseek-v4-flash")
-_EXTRACTION_MAX_TOKENS = int(os.environ.get("ICARUS_EXTRACTION_MAX_TOKENS", "1024"))
+# Default matches the value setup/install.md marks "strongly recommended".  The
+# documented default extraction model is a reasoning model, and reasoning tokens
+# are charged against this budget: at 1024 the JSON reply is often cut off
+# mid-array (`finish_reason=length`), the parse fails, and capture silently
+# writes nothing.
+_EXTRACTION_MAX_TOKENS = int(os.environ.get("ICARUS_EXTRACTION_MAX_TOKENS", "4096"))
+_MEMORY_DEGRADED_WARNING = os.environ.get(
+    "ICARUS_MEMORY_DEGRADED_WARNING",
+    "⚠️ Semantic Wiki search is temporarily unavailable; this response may use incomplete context.",
+).strip()
 
 
 def _resolve_llm_endpoint() -> str:
@@ -138,6 +168,56 @@ _injected_qdrant: set = set()
 _injected_sessions: set = set()
 
 
+def _load_context_enhancer():
+    """Load context_enhancer in both source and mounted Hermes layouts.
+
+    Upstream source checkouts expose ``scripts`` as an importable namespace
+    package. Container deployments commonly mount the single helper below the
+    Hermes data directory while the agent process runs from another cwd, so
+    that namespace is absent from ``sys.path``. Resolve that layout explicitly
+    instead of making retrieval depend on the process working directory.
+    """
+    try:
+        return importlib.import_module("scripts.context_enhancer")
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("scripts", "scripts.context_enhancer"):
+            raise
+
+    candidates = []
+    configured = os.environ.get("ICARUS_CONTEXT_ENHANCER_PATH", "").strip()
+    if configured:
+        candidates.append(Path(configured).expanduser())
+
+    hermes_home = getattr(state, "HERMES_HOME", None)
+    if hermes_home:
+        candidates.append(Path(hermes_home) / "scripts" / "context_enhancer.py")
+
+    candidates.append(Path(__file__).resolve().parents[1] / "scripts" / "context_enhancer.py")
+
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        module_name = "icarus_context_enhancer"
+        cached = sys.modules.get(module_name)
+        if cached is not None:
+            return cached
+        spec = importlib.util.spec_from_file_location(module_name, candidate)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(module_name, None)
+            raise
+        return module
+
+    raise ModuleNotFoundError(
+        "context_enhancer.py was not found; set ICARUS_CONTEXT_ENHANCER_PATH"
+    )
+
+
 def _tokenize(text):
     words = set(re.findall(r"[a-z0-9]+", text.lower()))
     return words - {"the", "a", "an", "is", "was", "are", "to", "of", "in", "for",
@@ -179,6 +259,7 @@ def on_session_start(session_id="", platform="", **kwargs):
     _injected_sessions.clear()
     state.session_id = session_id
     state.exchanges = []
+    state.pending_events = []
     state._recall_log = []
 
     creative = state.load_creative()
@@ -268,12 +349,11 @@ def _is_social_close(text):
     return False
 
 
-def _search_qdrant(query, top_k=2, threshold=0.72):
+def _search_qdrant_with_status(query, top_k=2, threshold=0.72):
     """Search Qdrant knowledge_base via context_enhancer pipeline.
 
-    Returns list of result dicts with keys: id, score, title,
-    content_preview, source, tags.
-    Returns empty list on any failure (fail-open).
+    Returns ``(results, error_code)``. Failures remain fail-open, but callers
+    receive a stable error code so degraded semantic recall is not silent.
     """
     old_api_key = os.environ.get("OPENROUTER_API_KEY")
     try:
@@ -282,21 +362,24 @@ def _search_qdrant(query, top_k=2, threshold=0.72):
         if _OPENROUTER_KEY and not old_api_key:
             os.environ["OPENROUTER_API_KEY"] = _OPENROUTER_KEY
 
-        from scripts.context_enhancer import (
-            embed_query, embed_query_sparse, search_with_fallback
-        )
-        dense = embed_query(query)
-        sparse = embed_query_sparse(query)
-        results, _level, _qdrant_ms, _fallback_ms = search_with_fallback(
-            dense_vector=dense,
+        context_enhancer = _load_context_enhancer()
+        embedding = context_enhancer.embed_query_with_status(query)
+        sparse = context_enhancer.embed_query_sparse(query)
+        results, level, _qdrant_ms, _fallback_ms = context_enhancer.search_with_fallback(
+            dense_vector=embedding.vector,
             sparse_vector=sparse,
             query_text=query,
             top_k=top_k,
             score_threshold=threshold,
         )
-        return results
+        error = embedding.error
+        if error is None and level in ("lexical", "sqlite"):
+            error = "qdrant_semantic_search_unavailable"
+        return results, error
     except Exception:
-        return []
+        logger.warning("icarus: Qdrant semantic search failed", exc_info=True)
+        return [], "semantic_search_failed"
+
     finally:
         # Restore original env state — never leave a mutation behind.
         if old_api_key is None:
@@ -305,17 +388,42 @@ def _search_qdrant(query, top_k=2, threshold=0.72):
             os.environ["OPENROUTER_API_KEY"] = old_api_key
 
 
+def _search_qdrant(query, top_k=2, threshold=0.72):
+    """Backward-compatible list-only Qdrant search helper."""
+    results, _error = _search_qdrant_with_status(query, top_k, threshold)
+    return results
+
+
+def _memory_warning_context(error_code):
+    """Build trusted prompt context that requires a visible user warning."""
+    warning = _MEMORY_DEGRADED_WARNING or (
+        "⚠️ Semantic Wiki search is temporarily unavailable; "
+        "this response may use incomplete context."
+    )
+    return (
+        "[memory-retrieval-warning]\n"
+        f"Dense semantic Wiki retrieval degraded ({error_code}). "
+        "Mention this limitation when it affects the answer. Diagnostic summary:\n"
+        f"{warning}"
+    )
+
+
 # ── Session history search (FTS5 over state.db) ──────────────
 
 
 def _resolve_state_db():
-    """Locate the Hermes session DB. Prefer state.HERMES_HOME, fall back to ~/.hermes."""
+    """Locate the Hermes session DB (profile-aware).
+
+    Resolves via state.hermes_home() — which follows HERMES_HOME when a
+    non-default profile is active — and falls back to the default profile's
+    ~/.hermes/state.db.
+    """
     import sqlite3  # noqa: F401 (ensure available)
     candidates = []
-    home = getattr(state, "HERMES_HOME", None)
-    if home:
-        candidates.append(Path(home) / "state.db")
-    candidates.append(Path.home() / ".hermes" / "state.db")
+    home = getattr(state, "hermes_home", None)
+    if callable(home):
+        candidates.append(home() / "state.db")
+    # Never cross into the default profile when an explicit profile has no DB.
     for c in candidates:
         if c and c.exists():
             return c
@@ -364,7 +472,8 @@ def _search_sessions(query, current_session_id="", top_k=2):
             (fts_query, current_session_id),
         ).fetchall()
         con.close()
-    except Exception:
+    except Exception as e:
+        logger.warning("icarus: session recall failed — %s", e, exc_info=True)
         return []
 
     out = []
@@ -402,9 +511,9 @@ def _search_facts(query, top_k=3):
     """
     import sqlite3
     db = Path.home() / ".hermes" / "memory_store.db"
-    home = getattr(state, "HERMES_HOME", None)
-    if home and (Path(home) / "memory_store.db").exists():
-        db = Path(home) / "memory_store.db"
+    home = getattr(state, "hermes_home", None)
+    if callable(home):
+        db = home() / "memory_store.db"
     if not db.exists():
         return []
 
@@ -429,7 +538,8 @@ def _search_facts(query, top_k=3):
             (fts_query, top_k),
         ).fetchall()
         con.close()
-    except Exception:
+    except Exception as e:
+        logger.warning("icarus: fact recall failed — %s", e, exc_info=True)
         return []
 
     return [r["content"][:200] for r in rows if r["content"]]
@@ -552,7 +662,50 @@ _COLLAPSE_DEBUG = os.environ.get("ICARUS_COLLAPSE_DEBUG", "0").strip().lower() i
 
 
 def _fabric_text(e):
-    return e.get("summary") or e.get("_body") or e.get("body") or ""
+    summary = e.get("summary") or ""
+    body = e.get("_body") or e.get("body") or ""
+    return f"{summary} {body}".strip()
+
+
+_EXCERPT_SENTENCES = 2
+_EXCERPT_SENTENCE_CHARS = 200
+_EXCERPT_CHARS = 400
+
+
+def _fabric_context_excerpt(entry, query=""):
+    """Render a bounded Fabric memory with both its label and useful evidence.
+
+    The body excerpt is the two sentences that share the most tokens with the
+    query, kept in the body's order. A single best sentence lost the value
+    whenever an earlier sentence tied with it: a ``## Context`` line that
+    restates the request matches the query as well as the line that holds the
+    answer, and the first of the two used to win. Markdown headings are not
+    candidates.
+    """
+    summary = _sanitize_context_text(entry.get("summary", ""), max_len=160)
+    body = entry.get("_body") or entry.get("body") or ""
+    body = _sanitize_context_text(body, max_len=6000)
+    query_tokens = _tokenize(query)
+    if body and query_tokens:
+        sentences = [
+            part.strip()
+            for part in re.split(r"(?<=[.!?])\s+|\n+", body)
+            if part.strip() and not part.strip().startswith("#")
+        ]
+        ranked = sorted(
+            (
+                (len(query_tokens & _tokenize(part)), index)
+                for index, part in enumerate(sentences)
+            ),
+            key=lambda item: (-item[0], item[1]),
+        )
+        chosen = sorted(index for overlap, index in ranked[:_EXCERPT_SENTENCES] if overlap)
+        if chosen:
+            body = " ".join(sentences[i][:_EXCERPT_SENTENCE_CHARS] for i in chosen)
+    body = body[:_EXCERPT_CHARS]
+    if summary and body:
+        return f"{summary}\n  {body}"
+    return summary or body
 
 
 def _qdrant_text(r):
@@ -713,8 +866,11 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
     # Threshold lowered 0.72 → 0.55: legitimate queries scored 0.57-0.63 and
     # were silently filtered out by the old 0.72 gate.
     qdrant_results = []
+    memory_warning = None
     if not is_social:
-        qdrant_results = _search_qdrant(user_message, top_k=2, threshold=0.55)
+        qdrant_results, memory_warning = _search_qdrant_with_status(
+            user_message, top_k=2, threshold=0.55
+        )
 
     # ── Session history (FTS5 over state.db) — the layer that holds
     #    "this was already built in a prior session". No automatic injection
@@ -729,8 +885,18 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
     if is_first_turn and not is_social:
         fact_results = _search_facts(user_message, top_k=3)
 
+    logger.info(
+        "ICARUS_RECALL: fabric=%d qdrant=%d sessions=%d facts=%d",
+        len(results), len(qdrant_results),
+        len(session_results), len(fact_results),
+    )
+    q_levels = sorted({str(r.get("fallback_level") or "") for r in qdrant_results if r.get("fallback_level")})
+    if q_levels:
+        logger.info("ICARUS_RECALL_QDRANT_LEVEL: %s", ",".join(q_levels))
+
     # ── Bail if nothing from any source ──
-    if not results and not qdrant_results and not session_results and not fact_results:
+    if (not results and not qdrant_results and not session_results
+            and not fact_results and not memory_warning):
         return None
 
     # ── Non-bijunctive collapse ──
@@ -745,14 +911,18 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
 
     parts = []
 
+    # A failed dense lookup must never be invisible. This trusted instruction
+    # makes the assistant disclose the degraded Wiki/context recall before the
+    # answer while the remaining Fabric/FTS/lexical layers stay fail-open.
+    if memory_warning:
+        parts.append(_memory_warning_context(memory_warning))
+
     # Fabric context (dedup against previously injected entry ids)
     if results:
         lines = ["[fabric] relevant to your request:"]
         emitted = 0
         for e in results:
-            summary = _sanitize_context_text(
-                e.get("summary") or e.get("_body", e.get("body", "")), max_len=80
-            )
+            summary = _fabric_context_excerpt(e, user_message)
             eid = str(e.get("id", "")) or summary[:60]
             if eid in _injected_fabric:
                 continue
@@ -765,7 +935,11 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
 
     # Qdrant context (dedup against previously injected point ids)
     if qdrant_results:
-        lines = ["[qdrant] knowledge base:"]
+        level = next((r.get("fallback_level") for r in qdrant_results if r.get("fallback_level")), "")
+        qlabel = "[qdrant] knowledge base:"
+        if level and level not in ("hybrid", "dense-only"):
+            qlabel = f"[qdrant-{level}] knowledge base:"
+        lines = [qlabel]
         emitted = 0
         for r in qdrant_results:
             rid = str(r.get("id", "")) or str(r.get("content_preview", ""))[:40]
@@ -824,11 +998,9 @@ def post_llm_call(session_id="", user_message="", assistant_response="", platfor
         "assistant": assistant_response[:500],
     })
 
-    agent = state.AGENT_NAME or "agent"
     plat = platform or "cli"
 
-    # capture decisions: requires decision + outcome in response, AND a substantial
-    # user request (>50 chars) to ground the claim
+    # Detector only: never write to disk here. Persistence is on_session_end.
     user_text = (user_message or "").strip()
     if (state.DECISION_RE.search(assistant_response)
             and state.OUTCOME_RE.search(assistant_response)
@@ -837,8 +1009,14 @@ def post_llm_call(session_id="", user_message="", assistant_response="", platfor
         body = f"Task: {user_text[:_TASK_MAX]}\n\nResult: {assistant_response[:_RESULT_MAX]}"
         summary = assistant_response[:80].replace("\n", " ")
         entry_status = "completed" if state.COMPLETION_RE.search(assistant_response) else ""
-        state.write_entry("decision", body, summary,
-                         platform=plat, status=entry_status, training_value="high")
+        state.pending_events.append({
+            "type": "decision",
+            "content": body,
+            "summary": summary,
+            "platform": plat,
+            "status": entry_status,
+            "training_value": "high",
+        })
 
     # creative tracking (uses broader _THEME_RE, doesn't write entries)
     creative = state.load_creative()
@@ -977,7 +1155,17 @@ def _llm_extract_entries(transcript):
         )
         resp = urllib.request.urlopen(req, timeout=45)
         body = json.loads(resp.read().decode("utf-8"))
-        raw = body["choices"][0]["message"]["content"]
+        choice = body["choices"][0]
+        raw = choice["message"]["content"]
+
+        # A reply cut off by the token budget cannot be parsed, and the caller
+        # only sees "no entries". Say why, and how to fix it.
+        if (choice.get("finish_reason") or "") == "length":
+            logger.warning(
+                "icarus: extraction reply truncated (finish_reason=length, "
+                "max_tokens=%s) — nothing will be captured for this turn; raise "
+                "ICARUS_EXTRACTION_MAX_TOKENS for this model (reasoning tokens "
+                "count against it)", _EXTRACTION_MAX_TOKENS)
 
         # Parse JSON from response (robust — handles markdown fences, null)
         if raw is None:
@@ -1019,6 +1207,15 @@ def _llm_extract_entries(transcript):
                 "content": content[:2000],
                 "training_value": entry.get("training_value", "normal")
             })
+
+        # A model that answers with a different JSON shape (e.g. key/value pairs
+        # instead of type/summary/content) is filtered out here; without this
+        # line the caller only sees an empty list and the capture looks "empty".
+        if extracted and not valid:
+            logger.warning(
+                "icarus: extraction returned %d entry/entries, all rejected by "
+                "validation (need type in %s, summary >= 10 chars, content >= 60 "
+                "chars) — nothing captured", len(extracted), sorted(allowed_types))
 
         return valid
 
@@ -1074,36 +1271,82 @@ def _legacy_session_write(platform, scores):
                      training_value=tv, status="completed")
 
 
+def _summary_tokens(text):
+    return {t for t in re.findall(r"[a-z0-9]{4,}", (text or "").lower())}
+
+
+def _consolidate_candidates(pending, llm_entries, platform):
+    """Single writer: LLM extracts win; regex candidates fill gaps only."""
+    out = []
+    seen = []
+    for entry in llm_entries or []:
+        item = {
+            "type": entry.get("type") or "note",
+            "content": entry.get("content") or "",
+            "summary": entry.get("summary") or "",
+            "platform": platform,
+            "training_value": entry.get("training_value", "normal"),
+            "status": "completed",
+        }
+        out.append(item)
+        seen.append((_summary_tokens(item["summary"]), item["type"]))
+    for cand in pending or []:
+        tokens = _summary_tokens(cand.get("summary"))
+        ctype = cand.get("type") or "decision"
+        duplicate = False
+        for stok, stype in seen:
+            if stype != ctype or not tokens or not stok:
+                continue
+            overlap = len(tokens & stok) / max(len(tokens | stok), 1)
+            if overlap >= 0.5:
+                duplicate = True
+                break
+        if duplicate:
+            continue
+        out.append({
+            "type": ctype,
+            "content": cand.get("content") or "",
+            "summary": cand.get("summary") or "",
+            "platform": cand.get("platform") or platform,
+            "training_value": cand.get("training_value", "high"),
+            "status": cand.get("status") or "completed",
+        })
+        seen.append((tokens, ctype))
+    return out
+
+
 def on_session_end(session_id="", platform="", completed=False, **kwargs):
-    """Score session, extract entries via LLM, fall back to legacy truncation."""
+    """Score session, consolidate detectors, persist once."""
     creative = state.load_creative()
     state.write_memory_file(creative)
 
     if not state.exchanges:
+        state.pending_events = []
         return
 
     scores = state.score_session()
     if scores["total"] < 0.2:
+        state.pending_events = []
         return
 
     plat = platform or "cli"
-
-    # ── LLM extraction (primary) ──
     transcript = _build_transcript(state.exchanges)
-    entries = _llm_extract_entries(transcript)
+    llm_entries = _llm_extract_entries(transcript)
+    to_write = _consolidate_candidates(state.pending_events, llm_entries, plat)
+    state.pending_events = []
 
-    if entries:
-        for entry in entries:
+    if to_write:
+        for entry in to_write:
             state.write_entry(
                 entry["type"],
                 entry["content"],
                 entry["summary"],
-                platform=plat,
+                platform=entry.get("platform") or plat,
                 training_value=entry.get("training_value", "normal"),
-                status="completed"
+                status=entry.get("status") or "completed",
             )
-        logger.info("icarus: LLM extracted %d entries from session", len(entries))
+        logger.info("icarus: persisted %d fabric entries (llm=%d pending-merged)",
+                    len(to_write), len(llm_entries or []))
     else:
-        # ── Legacy fallback ──
         logger.info("icarus: LLM extraction produced nothing — using legacy truncation")
         _legacy_session_write(platform, scores)

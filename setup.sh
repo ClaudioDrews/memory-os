@@ -63,10 +63,61 @@ else
 fi
 
 REPO_URL="https://github.com/ClaudioDrews/memory-os.git"
-REPO_DIR="${HOME}/memory-os"
-HERMES_HOME="${HOME}/.hermes"
-VAULT_PATH="${VAULT_PATH:-${HOME}/vault}"
+REPO_DIR="${MEMORY_OS_ROOT:-${SCRIPT_DIR}}"
+if [ ! -f "${REPO_DIR}/docker/docker-compose.yml" ]; then REPO_DIR="${HOME}/memory-os"; fi
+
+# ── Profile support ─────────────────────────────────────────────────────────
+# Pass --profile <name> to install into that Hermes profile instead of the
+# default ~/.hermes.  Each profile gets its own HERMES_HOME
+# (<root>/profiles/<name>), so its memory (fabric, state.db, logs) stays
+# isolated from other profiles.
+PROFILE_NAME=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --profile)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then fail "--profile requires a name"; exit 1; fi
+            PROFILE_NAME="$2"; shift 2 ;;
+        --profile=*)
+            PROFILE_NAME="${1#--profile=}"
+            if [ -z "$PROFILE_NAME" ]; then fail "--profile requires a name"; exit 1; fi
+            shift ;;
+        *) fail "Unknown option: $1"; exit 1 ;;
+    esac
+done
+
+# Restrict to a safe charset — PROFILE_NAME becomes a directory component
+# below, so reject anything that could escape ~/.hermes/profiles/.
+case "${PROFILE_NAME}" in
+    *[!A-Za-z0-9_-]*)
+        fail "Invalid --profile name '${PROFILE_NAME}' — use only letters, numbers, '_' and '-'"
+        exit 1
+        ;;
+esac
+
+if [ -n "${PROFILE_NAME}" ]; then
+    HERMES_HOME="${HOME}/.hermes/profiles/${PROFILE_NAME}"
+else
+    HERMES_HOME="${HERMES_HOME:-${HOME}/.hermes}"
+fi
+# Export so subprocesses (setup/setup_db.py, python3 invocations below) that
+# read HERMES_HOME from the environment see the active profile instead of
+# silently falling back to ~/.hermes.
+export HERMES_HOME
+
+VAULT_PATH="${VAULT_PATH:-${HERMES_HOME}/vault}"
 ENV_FILE="${HERMES_HOME}/.env"
+# A profile must never replace another profile's containers/volumes or ports.
+if [ -n "${PROFILE_NAME}" ]; then
+    if [ -z "${QDRANT_HOST_PORT:-}" ] || [ -z "${REDIS_HOST_PORT:-}" ]; then
+        fail "Profile installs require distinct QDRANT_HOST_PORT and REDIS_HOST_PORT"
+        exit 1
+    fi
+    VAULT_PATH="${VAULT_PATH:-${HERMES_HOME}/vault}"
+fi
+QDRANT_HOST_PORT="${QDRANT_HOST_PORT:-6333}"
+REDIS_HOST_PORT="${REDIS_HOST_PORT:-6379}"
+COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-memory-os-${PROFILE_NAME:-default}}"
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Phase 1: Bootstrap — clone repo if needed
@@ -76,6 +127,18 @@ banner "Phase 1: Bootstrap"
 if [ -d "${REPO_DIR}/.git" ]; then
     ok "Repo already exists at ${REPO_DIR}"
     cd "${REPO_DIR}"
+elif [ -f "${REPO_DIR}/docker/docker-compose.yml" ] && [ -f "${REPO_DIR}/setup.sh" ]; then
+    # A usable checkout is a tree that carries the compose file — not
+    # necessarily a clone. Archive-extracted trees (GitHub "Download ZIP", a
+    # release tarball) and plain copies have no .git; testing only for .git made
+    # the installer `git clone` over a non-empty directory and abort with
+    # `fatal: destination path ... already exists` (exit 128 under pipefail).
+    ok "Using existing checkout at ${REPO_DIR} (copied tree, no .git)"
+    cd "${REPO_DIR}"
+elif [ -e "${REPO_DIR}" ] && [ -n "$(ls -A "${REPO_DIR}" 2>/dev/null)" ]; then
+    fail "${REPO_DIR} exists but is not a Memory OS checkout"
+    fail "Move it aside, or set MEMORY_OS_ROOT to the checkout location, then re-run"
+    exit 1
 else
     info "Cloning Memory OS..."
     git clone "${REPO_URL}" "${REPO_DIR}" 2>&1 | tail -1
@@ -124,20 +187,95 @@ fi
 # ──────────────────────────────────────────────────────────────────────────────
 banner "Phase 3: Python Dependencies"
 
-if [ -f "requirements.txt" ]; then
-    # Install in current environment (local user or venv)
-    if pip install --user -r requirements.txt --quiet 2>&1 | tail -3; then
-        ok "Python dependencies installed"
-    else
-        warn "pip install failed — trying with --break-system-packages"
-        pip install --break-system-packages -r requirements.txt --quiet 2>&1 || {
-            fail "Could not install Python dependencies"
-            exit 1
-        }
-        ok "Python dependencies installed (--break-system-packages)"
-    fi
+REQ_FILE="${REPO_DIR}/requirements.txt"
+if [ -f "${REQ_FILE}" ]; then
+    : # dependencies are installed below, into both interpreters that need them
 else
     fail "requirements.txt not found at $(pwd)"
+    exit 1
+fi
+
+# The Hermes install ships uv, which installs into any interpreter without
+# system privileges — the only route that works on a Hermes venv (it has no
+# pip) and on PEP 668 "externally managed" system pythons.
+# Hermes before v1.0 keeps it at ~/.hermes/bin/uv; v1.0 keeps a versioned copy
+# under ~/.hermes/tools/uv-<version>-<platform>/uv.
+newest() { ls -d "$@" 2>/dev/null | sort -V | tail -1; }
+UV_BIN=""
+if [ -x "${HERMES_HOME}/bin/uv" ]; then
+    UV_BIN="${HERMES_HOME}/bin/uv"
+elif [ -n "$(newest "${HERMES_HOME}"/tools/uv-*/uv)" ]; then
+    UV_BIN="$(newest "${HERMES_HOME}"/tools/uv-*/uv)"
+elif command -v uv >/dev/null 2>&1; then
+    UV_BIN="$(command -v uv)"
+fi
+
+install_requirements() {
+    # $1 = interpreter, $2 = label, $3 = "system" for a non-venv interpreter
+    local py="$1" label="$2" kind="${3:-venv}"
+    [ -x "${py}" ] || return 2
+    if [ -n "${UV_BIN}" ]; then
+        if [ "${kind}" = "system" ]; then
+            # uv has no --user: install into this interpreter's user site
+            # directory, which is on its sys.path and needs no privileges.
+            local usersite usersite_cmd='import site; print(site.getusersitepackages())'
+            usersite="$("${py}" -c "${usersite_cmd}" 2>/dev/null || true)"
+            if [ -n "${usersite}" ] && \
+               "${UV_BIN}" pip install --quiet --target "${usersite}" --python "${py}" -r "${REQ_FILE}" 2>&1 | tail -2; then
+                ok "Python dependencies installed for ${label} (uv --target)"
+                return 0
+            fi
+        elif "${UV_BIN}" pip install --quiet --python "${py}" -r "${REQ_FILE}" 2>&1 | tail -2; then
+            ok "Python dependencies installed for ${label} (uv)"
+            return 0
+        fi
+    fi
+    if "${py}" -m pip --version >/dev/null 2>&1; then
+        # --user keeps the system environment clean; --break-system-packages is
+        # what a PEP 668 ("externally managed") interpreter requires.
+        if "${py}" -m pip install --quiet --user --break-system-packages -r "${REQ_FILE}" 2>&1 | tail -2 \
+           || "${py}" -m pip install --quiet --break-system-packages -r "${REQ_FILE}" 2>&1 | tail -2; then
+            ok "Python dependencies installed for ${label} (pip)"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+# Two interpreters matter, and they are not the same one:
+#   - the system python3 runs the scheduled scripts (wiki watcher, triggers);
+#   - the Hermes runtime (its own venv) imports the Icarus plugin and the
+#     context enhancer, so it needs the same dependencies.
+DEPS_MISSING=0
+SYSTEM_PY="$(command -v python3 || true)"
+if install_requirements "${SYSTEM_PY}" "system python3 (scheduled scripts)" "system"; then
+    :
+else
+    fail "Could not install dependencies for ${SYSTEM_PY:-python3}"
+    DEPS_MISSING=1
+fi
+
+# Hermes before v1.0 runs from its own venv; v1.0 runs from a standalone
+# interpreter under ~/.hermes/tools/python-<version>-<platform>/, with no venv.
+HERMES_PY="${HERMES_HOME}/hermes-agent/venv/bin/python"
+if [ ! -x "${HERMES_PY}" ] && [ -n "$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)" ]; then
+    HERMES_PY="$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)"
+fi
+if [ -x "${HERMES_PY}" ]; then
+    if install_requirements "${HERMES_PY}" "Hermes runtime (plugin, context enhancer)"; then
+        :
+    else
+        fail "Could not install dependencies into the Hermes runtime (${HERMES_PY})"
+        DEPS_MISSING=1
+    fi
+else
+    warn "Hermes runtime interpreter not found at ${HERMES_PY} — skipped those dependencies"
+    info "If the plugin reports missing modules, run: ${UV_BIN:-uv} pip install --python <hermes venv python> -r requirements.txt"
+fi
+
+if [ "${DEPS_MISSING}" -eq 1 ]; then
+    fail "Python dependencies are incomplete — the plugin or the scheduled scripts will fail to import"
+    info "Install uv (ships with Hermes under ${HERMES_HOME}/bin or ${HERMES_HOME}/tools) or pip (e.g. apt-get install python3-pip), then re-run this script"
     exit 1
 fi
 
@@ -164,11 +302,28 @@ ICARUS_DEST="${HERMES_HOME}/plugins/icarus"
 
 if [ -d "icarus" ]; then
     mkdir -p "${HERMES_HOME}/plugins"
-    cp -r icarus/ "${ICARUS_DEST}/"
+    # Replace the dest on every run. `cp -r icarus/ dest/` into an existing
+    # dest nests a second icarus/ directory, which is what a second
+    # (advertised-idempotent) installer run used to do.
+    rm -rf "${ICARUS_DEST}"
+    cp -r icarus "${ICARUS_DEST}"
     ok "Icarus plugin installed at ${ICARUS_DEST}"
 else
     fail "icarus/ directory not found"
     exit 1
+fi
+
+# Hermes 0.21+ copies plugins as opt-in. Without this step, `hermes plugins
+# list` shows icarus as "not enabled" and the hooks never run. --no-allow-tool-override
+# skips the TTY prompt so curl|bash stays non-interactive.
+if command -v hermes >/dev/null 2>&1; then
+    if hermes plugins enable icarus --no-allow-tool-override >/dev/null 2>&1; then
+        ok "Icarus plugin enabled"
+    else
+        warn "Icarus copied but not enabled — run: hermes plugins enable icarus"
+    fi
+else
+    warn "'hermes' not on PATH — enable later: hermes plugins enable icarus"
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -201,6 +356,15 @@ chmod -R 755 "${VAULT_PATH}/fabric"
 ok "Directory structure created at ${VAULT_PATH}"
 info "Permissions set to 755 on wiki/ and fabric/ (ensures Docker worker read access)"
 
+if [ -n "${PROFILE_NAME}" ]; then
+    # Profiles default to their own fabric under HERMES_HOME (see Phase 8 —
+    # we deliberately don't write FABRIC_DIR into the profile .env), so
+    # create it here rather than relying on the shared ${VAULT_PATH}/fabric.
+    mkdir -p "${HERMES_HOME}/fabric"
+    chmod -R 755 "${HERMES_HOME}/fabric"
+    ok "Profile fabric directory created at ${HERMES_HOME}/fabric"
+fi
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Phase 7: Docker Stack
 # ──────────────────────────────────────────────────────────────────────────────
@@ -215,54 +379,126 @@ fi
 
 cd "${DOCKER_DIR}"
 
+# ── Embedding / LLM provider ────────────────────────────────────────────────
+# Precedence: environment variable > value in the Compose env file a previous
+# run wrote > value in the profile .env > default. A local or self-hosted
+# OpenAI-compatible endpoint needs no API key at all, so the key is only
+# requested when the endpoint really is OpenRouter.
+#
+# The worker reads the Compose env file and runs in a container; the profile
+# .env holds the host-side form of the same endpoints (127.0.0.1, see
+# host_reachable below). Reading the profile .env first made every second run
+# hand the worker 127.0.0.1, which inside the container is the container
+# itself, so ingestion failed while the installer reported success. A value
+# taken from the profile .env is turned back into its container-facing form.
+DOCKER_ENV_FILE="${HERMES_HOME}/memory-os-compose.env"
+env_value() { sed -n "s/^$1=//p" "${ENV_FILE}" 2>/dev/null | tail -1 || true; }
+compose_value() { sed -n "s/^$1=//p" "${DOCKER_ENV_FILE}" 2>/dev/null | tail -1 || true; }
+container_reachable() {
+    local v="$1"
+    v="${v//:\/\/127.0.0.1/://host.docker.internal}"
+    printf '%s' "${v//:\/\/localhost/://host.docker.internal}"
+}
+worker_value() {
+    local v
+    v="$(compose_value "$1")"
+    [ -n "${v}" ] || v="$(env_value "$1")"
+    printf '%s' "${v}"
+}
+
+EMBEDDING_API_BASE="${EMBEDDING_API_BASE:-$(container_reachable "$(worker_value EMBEDDING_API_BASE)")}"
+EMBEDDING_MODEL="${EMBEDDING_MODEL:-$(worker_value EMBEDDING_MODEL)}"
+EMBEDDING_API_KEY="${EMBEDDING_API_KEY:-$(worker_value EMBEDDING_API_KEY)}"
+EMBEDDING_DIMS="${EMBEDDING_DIMS:-$(worker_value EMBEDDING_DIMS)}"
+LLM_BACKEND="${LLM_BACKEND:-$(worker_value LLM_BACKEND)}"
+OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-$(container_reachable "$(worker_value OLLAMA_BASE_URL)")}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-$(worker_value OLLAMA_MODEL)}"
+COLLECTION_NAME="${COLLECTION_NAME:-$(worker_value COLLECTION_NAME)}"
+EMBEDDING_API_BASE="${EMBEDDING_API_BASE:-https://openrouter.ai/api/v1}"
+EMBEDDING_MODEL="${EMBEDDING_MODEL:-qwen/qwen3-embedding-8b}"
+EMBEDDING_DIMS="${EMBEDDING_DIMS:-4096}"
+COLLECTION_NAME="${COLLECTION_NAME:-knowledge_base}"
+LLM_BACKEND="${LLM_BACKEND:-ollama}"
+OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-http://host.docker.internal:11434}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-deepseek-v4-flash:cloud}"
+
 # Detect API key from Hermes .env
 OPENROUTER_KEY=""
 if [ -f "${ENV_FILE}" ]; then
     OPENROUTER_KEY=$(grep -oP '(?:OPENROUTER.*API_KEY|LLM_API_KEY)=\K.*' "${ENV_FILE}" 2>/dev/null | head -1 || true)
 fi
+OPENROUTER_KEY="${OPENROUTER_KEY:-${OPENROUTER_API_KEY:-}}"
 
-if [ -z "${OPENROUTER_KEY}" ]; then
+if [ -n "${OPENROUTER_KEY}" ]; then
+    ok "Embedding endpoint ${EMBEDDING_API_BASE} with a configured key"
+elif [ "${EMBEDDING_API_BASE#*openrouter.ai}" != "${EMBEDDING_API_BASE}" ]; then
     echo ""
-    echo -e "  ${YELLOW}Could not find an API key in Hermes .env.${NC}"
+    echo -e "  ${YELLOW}No API key found for OpenRouter, the configured embedding endpoint.${NC}"
     echo "  The worker needs an embedding-capable API key (OpenRouter or compatible)."
+    echo "  Press Enter to skip and point EMBEDDING_API_BASE at a local endpoint instead"
+    echo "  (e.g. Ollama: EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768)."
     echo ""
-    read -r -p "  Paste your API key (e.g. sk-or-v1-...): " OPENROUTER_KEY
+    if [ -t 0 ]; then
+        read -r -p "  Paste your API key (e.g. sk-or-v1-...), or Enter to skip: " OPENROUTER_KEY || OPENROUTER_KEY=""
+    else
+        info "Not running interactively — no key can be entered here"
+    fi
     echo ""
+    if [ -z "${OPENROUTER_KEY}" ]; then
+        # Continuing would start a worker that refuses every job and still
+        # end with "installed successfully"; stop here instead.
+        fail "No embedding provider: OpenRouter is the default embedding endpoint and no key was found"
+        info "Either put OPENROUTER_API_KEY in ${ENV_FILE} (paid embeddings, ${EMBEDDING_MODEL}),"
+        info "or re-run with a local endpoint, for example:"
+        info "  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768 bash setup.sh"
+        info "The steps already done are safe to repeat."
+        exit 1
+    fi
+else
+    info "Embedding endpoint ${EMBEDDING_API_BASE} — no API key required"
 fi
 
 # Generate random Redis password
-REDIS_PW=$(openssl rand -hex 16)
+REDIS_PW="${REDIS_PASSWORD:-}"
+if [ -z "$REDIS_PW" ] && [ -f "$ENV_FILE" ]; then REDIS_PW=$(sed -n 's/^REDIS_PASSWORD=//p' "$ENV_FILE" | head -1); fi
+REDIS_PW="${REDIS_PW:-$(openssl rand -hex 16)}"
 
 # Create Docker Compose .env
-cat > .env << DOCKERENV
+if [ -n "${PROFILE_NAME}" ]; then STACK_FABRIC="${HERMES_HOME}/fabric"; else STACK_FABRIC="${VAULT_PATH}/fabric"; fi
+umask 077
+cat > "${DOCKER_ENV_FILE}" << DOCKERENV
 OPENROUTER_API_KEY=${OPENROUTER_KEY}
 REDIS_PASSWORD=${REDIS_PW}
-QDRANT_API_KEY=
-EMBEDDING_DIMS=4096
-COLLECTION_NAME=knowledge_base
+QDRANT_API_KEY=${QDRANT_API_KEY}
+QDRANT_HOST_PORT=${QDRANT_HOST_PORT}
+REDIS_HOST_PORT=${REDIS_HOST_PORT}
+EMBEDDING_API_BASE=${EMBEDDING_API_BASE}
+EMBEDDING_MODEL=${EMBEDDING_MODEL}
+EMBEDDING_API_KEY=${EMBEDDING_API_KEY}
+EMBEDDING_DIMS=${EMBEDDING_DIMS}
+COLLECTION_NAME=${COLLECTION_NAME}
+LLM_BACKEND=${LLM_BACKEND}
+OLLAMA_BASE_URL=${OLLAMA_BASE_URL}
+OLLAMA_MODEL=${OLLAMA_MODEL}
 LOG_LEVEL=INFO
 MEMORY_OS_WIKI_PATH=${VAULT_PATH}/wiki
 MEMORY_OS_HERMES_HOME=${HERMES_HOME}
-MEMORY_OS_FABRIC_DIR=${VAULT_PATH}/fabric
+MEMORY_OS_FABRIC_DIR=${STACK_FABRIC}
 DOCKERENV
 
-ok "docker/.env created"
-
-# Patch docker-compose.yml: remove Qdrant API key line when empty (v1.17+ enables auth on empty key)
-if [ -z "${QDRANT_API_KEY}" ]; then
-    info "Qdrant API key not set — disabling Qdrant authentication"
-    sed -i '/^.*QDRANT__SERVICE__API_KEY:/s/.*/      # QDRANT__SERVICE__API_KEY: disabled (no key set)/' docker-compose.yml
-fi
+ok "Profile-specific Compose environment created"
+info "Worker embedding: ${EMBEDDING_MODEL} @ ${EMBEDDING_API_BASE}, ${EMBEDDING_DIMS} dims, collection ${COLLECTION_NAME}"
+compose() { docker compose --env-file "${DOCKER_ENV_FILE}" -p "${COMPOSE_PROJECT_NAME}" "$@"; }
 
 # Pull pre-built images first (Redis, Qdrant) — fast
 info "Downloading pre-built images (Redis, Qdrant)..."
-docker compose pull redis qdrant 2>&1 | tail -3
+compose pull redis qdrant 2>&1 | tail -3
 ok "Base images downloaded"
 
 # Build worker image — SLOW on first run (gcc + build-essential)
 info "Building worker image (may take 5-10 minutes on first run)..."
 info "  (Future builds will use Docker cache)"
-if docker compose build worker 2>&1; then
+if compose build worker 2>&1; then
     ok "Worker image built"
 else
     fail "Failed to build worker image"
@@ -271,7 +507,7 @@ fi
 
 # Start everything
 info "Starting containers..."
-if docker compose up -d 2>&1; then
+if compose up -d 2>&1; then
     ok "Docker stack started (redis, qdrant, worker)"
 else
     fail "docker compose up failed — check Docker"
@@ -281,7 +517,7 @@ fi
 # Wait for healthy
 info "Waiting for services to become healthy..."
 sleep 3
-if docker compose ps --format json 2>/dev/null | grep -q '"Health":"healthy"'; then
+if compose ps --format json 2>/dev/null | grep -q '"Health":"healthy"'; then
     ok "All services healthy"
 else
     warn "Services may still be starting — check with: docker compose ps"
@@ -295,13 +531,21 @@ cd "${REPO_DIR}"
 # ──────────────────────────────────────────────────────────────────────────────
 banner "Phase 7b: Wiki Watcher"
 
-CRON_ENTRY="0 * * * * cd ${REPO_DIR} && python3 scripts/wiki_continuous_ingest.py >> ${HERMES_HOME}/logs/wiki-ingest.log 2>&1"
-CRON_MARKER="# memory-os wiki watcher"
+CRON_ENTRY="0 * * * * cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" python3 scripts/wiki_continuous_ingest.py >> \"${HERMES_HOME}/logs/wiki-ingest.log\" 2>&1"
+# System crontab doesn't propagate Hermes's profile env the way Hermes cron
+# does, so HERMES_HOME is set inline above. The marker is per-profile too —
+# otherwise a second `setup.sh --profile X` run would see the first
+# profile's marker and skip installing its own cron entry.
+if [ -n "${PROFILE_NAME}" ]; then
+    CRON_MARKER="# memory-os wiki watcher (${PROFILE_NAME})"
+else
+    CRON_MARKER="# memory-os wiki watcher"
+fi
 
-if crontab -l 2>/dev/null | grep -qF "${CRON_MARKER}"; then
+if crontab -l 2>/dev/null | grep -qxF "${CRON_MARKER}"; then
     ok "Wiki watcher cron already installed"
 else
-    (crontab -l 2>/dev/null; echo "${CRON_MARKER}"; echo "${CRON_ENTRY}") | crontab -
+    (crontab -l 2>/dev/null || true; echo "${CRON_MARKER}"; echo "${CRON_ENTRY}") | crontab -
     ok "Wiki watcher cron installed (hourly ingestion)"
 fi
 
@@ -325,14 +569,40 @@ add_env() {
     echo "${key}=${value}" >> "${ENV_FILE}"
 }
 
-add_env "FABRIC_DIR" "${VAULT_PATH}/fabric"
+if [ -z "${PROFILE_NAME}" ]; then
+    add_env "FABRIC_DIR" "${VAULT_PATH}/fabric"
+else
+    # Leave FABRIC_DIR unset so each profile falls back to its own
+    # <HERMES_HOME>/fabric (hermes_env.fabric_dir()) instead of every
+    # profile colliding on the shared ${VAULT_PATH}/fabric.
+    info "FABRIC_DIR left unset — profile '${PROFILE_NAME}' defaults to ${HERMES_HOME}/fabric"
+fi
 add_env "ICARUS_EXTRACTION_MAX_TOKENS" "4096"
 add_env "ICARUS_EXTRACTION_MODEL" "deepseek/deepseek-v4-flash"
-add_env "EMBEDDING_API_BASE" "https://openrouter.ai/api/v1"
-add_env "EMBEDDING_MODEL" "qwen/qwen3-embedding-8b"
-add_env "EMBEDDING_API_KEY" ""
-add_env "EMBEDDING_DIMS" "4096"
-add_env "HERMES_AGENT_NAME" "hermes"
+# `host.docker.internal` is a Docker-only name: it resolves inside the worker
+# container (via extra_hosts), but NOT on the host, where the Hermes gateway and
+# the Icarus hook run scripts/context_enhancer.py. Writing it into the profile
+# .env made the host-side retrieval path fail to embed — dense and sparse both
+# errored, every query degraded to lexical fallback, and hybrid (BM25) retrieval
+# never ran. The Compose env file keeps the container-facing value; the profile
+# .env gets the host-reachable one.
+host_reachable() { printf '%s' "${1//host.docker.internal/127.0.0.1}"; }
+add_env "EMBEDDING_API_BASE" "$(host_reachable "${EMBEDDING_API_BASE}")"
+add_env "EMBEDDING_MODEL" "${EMBEDDING_MODEL}"
+add_env "EMBEDDING_API_KEY" "${EMBEDDING_API_KEY}"
+add_env "EMBEDDING_REQUEST_TIMEOUT" "30"
+add_env "EMBEDDING_REQUEST_RETRIES" "1"
+add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
+add_env "COLLECTION_NAME" "${COLLECTION_NAME}"
+add_env "LLM_BACKEND" "${LLM_BACKEND}"
+add_env "OLLAMA_BASE_URL" "$(host_reachable "${OLLAMA_BASE_URL}")"
+add_env "OLLAMA_MODEL" "${OLLAMA_MODEL}"
+add_env "HERMES_AGENT_NAME" "${PROFILE_NAME:-hermes}"
+add_env "QDRANT_URL" "http://127.0.0.1:${QDRANT_HOST_PORT}"
+add_env "REDIS_HOST" "127.0.0.1"
+add_env "REDIS_PORT" "${REDIS_HOST_PORT}"
+add_env "WIKI_ROOT" "${VAULT_PATH}/wiki"
+add_env "WORKER_WIKI_ROOT" "/wiki"
 add_env "REDIS_PASSWORD" "${REDIS_PW}"
 add_env "OPENROUTER_API_KEY" "${OPENROUTER_KEY}"
 
@@ -358,7 +628,6 @@ else
             ok "Mandatory Pre-Action Protocol already in SOUL.md"
         else
             echo "" >> "${SOUL_FILE}"
-            echo "<!-- Memory OS additions — do not duplicate -->" >> "${SOUL_FILE}"
             cat "${PROTOCOL_FILE}" >> "${SOUL_FILE}"
             ok "Mandatory Pre-Action Protocol appended to SOUL.md"
         fi
@@ -383,14 +652,23 @@ fi
 banner "Phase 10: Gateway"
 
 if command -v hermes >/dev/null 2>&1; then
-    info "Restarting Hermes gateway..."
-    if hermes gateway restart 2>&1; then
-        ok "Gateway restarted"
+    # `hermes gateway restart` on an installation without a gateway *service*
+    # starts the gateway in the foreground and never returns, which used to hang
+    # this script before it printed its summary. Only a real service is
+    # restarted, and even that is bounded.
+    if systemctl --user list-unit-files 2>/dev/null | grep -q "^hermes-gateway"; then
+        info "Restarting the Hermes gateway service..."
+        if timeout 120 hermes gateway restart >/dev/null 2>&1; then
+            ok "Gateway restarted"
+        else
+            warn "Gateway restart failed — run: hermes gateway restart"
+        fi
     else
-        warn "Gateway restart failed — restart manually with: hermes gateway restart"
+        info "No Hermes gateway service installed — nothing to restart"
+        info "Messaging and Hermes cron need it: hermes gateway install"
     fi
 else
-    warn "'hermes' command not available — restart the gateway manually"
+    warn "'hermes' command not available — install the gateway later with: hermes gateway install"
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -407,8 +685,8 @@ if [ "${FAIL}" -eq 0 ]; then
     echo -e "  ${GREEN}${BOLD}✅ Memory OS installed successfully!${NC}"
     echo ""
     echo "  To verify:"
-    echo "    • /plugins          → should show 'icarus'"
-    echo "    • docker compose ps → 3 services (redis, qdrant, worker)"
+    echo "    • hermes plugins list → icarus enabled"
+    echo "    • docker compose -f docker/docker-compose.yml --env-file ${DOCKER_ENV_FILE} -p ${COMPOSE_PROJECT_NAME} ps → 3 services (redis, qdrant, worker)"
     echo "    • fabric_brief()    → fabric entries (initially empty)"
     echo "    • qdrant_search()   → semantic search (requires populated wiki)"
     echo ""

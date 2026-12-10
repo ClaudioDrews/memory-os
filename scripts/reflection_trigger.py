@@ -28,8 +28,10 @@ from arq import create_pool
 from arq.connections import RedisSettings
 import redis.asyncio as aioredis
 
+from hermes_env import hermes_home, reflection_log
+
 # ─── Config ────────────────────────────────────────────────────────────────
-ENV_PATH = Path.home() / "ai-stack" / "cognitive-agent" / ".env"
+ENV_PATH = Path(os.environ.get("MEMORY_OS_ENV", str(hermes_home() / ".env")))
 if ENV_PATH.exists():
     load_dotenv(ENV_PATH)
 
@@ -44,7 +46,7 @@ redis_settings = RedisSettings(
     password=REDIS_PASSWORD or None,
 )
 
-LOG_FILE = Path.home() / ".hermes" / "logs" / "reflection_trigger.log"
+LOG_FILE = reflection_log()
 
 
 def log_message(msg: str):
@@ -60,7 +62,17 @@ def log_message(msg: str):
 
 
 async def is_idle() -> bool:
-    """Verifica se não há jobs pendentes nem em execução no ARQ."""
+    """Verifica se não há jobs pendentes nem em execução no ARQ 0.28+.
+
+    A fila padrão é o sorted set ``arq:queue`` (ZCARD), não uma list.
+    Jobs em execução são strings ``arq:in-progress:<job_id>``, não sets.
+    """
+    try:
+        from arq.constants import default_queue_name, in_progress_key_prefix
+    except Exception:
+        default_queue_name = "arq:queue"
+        in_progress_key_prefix = "arq:in-progress:"
+
     try:
         r = aioredis.Redis(
             host=REDIS_HOST, port=REDIS_PORT,
@@ -68,31 +80,27 @@ async def is_idle() -> bool:
             decode_responses=True,
         )
 
-        # ARQ armazena jobs em filas tipo 'arq:queue:default'
-        queue_names = ["arq:queue:default"]
-        qr_prefix = os.environ.get("ARQ_QUEUE_PREFIX", "arq:queue:")
-        if qr_prefix:
-            try:
-                found = await r.keys(f"{qr_prefix}*")
-                queue_names = list(found) if found else queue_names
-            except Exception:
-                pass
-
         total_pending = 0
+        queue_names = {default_queue_name, "arq:queue"}
+        async for key in r.scan_iter(match="arq:queue*"):
+            if key.endswith(":health-check"):
+                continue
+            queue_names.add(key)
+
         for qn in queue_names:
             try:
-                total_pending += await r.llen(qn)
+                qtype = await r.type(qn)
+                if qtype == "zset":
+                    total_pending += int(await r.zcard(qn) or 0)
+                elif qtype == "list":
+                    total_pending += int(await r.llen(qn) or 0)
             except Exception:
-                pass
+                await r.aclose()
+                return False
 
-        # Jobs em execução: ARQ usa sets tipo 'arq:in-progress:...'
-        in_progress_keys = await r.keys("arq:in-progress:*")
         total_in_progress = 0
-        for key in in_progress_keys:
-            try:
-                total_in_progress += await r.scard(key)
-            except Exception:
-                pass
+        async for _key in r.scan_iter(match=f"{in_progress_key_prefix}*"):
+            total_in_progress += 1
 
         await r.aclose()
         return (total_pending + total_in_progress) == 0
@@ -105,7 +113,7 @@ async def check_budget() -> tuple[bool, int, int]:
     """Retorna (permitido, used, max) baseado no contador da hora no SQLite."""
     try:
         import sqlite3
-        db_path = Path.home() / ".hermes" / "state.db"
+        db_path = hermes_home() / "state.db"
         hour_window = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
         conn = sqlite3.connect(str(db_path))
         c = conn.cursor()
@@ -123,7 +131,7 @@ def increment_budget():
     """Incrementa o contador de reflections no SQLite."""
     try:
         import sqlite3
-        db_path = Path.home() / ".hermes" / "state.db"
+        db_path = hermes_home() / "state.db"
         hour_window = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H")
         conn = sqlite3.connect(str(db_path))
         c = conn.cursor()

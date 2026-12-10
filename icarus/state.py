@@ -1,5 +1,9 @@
 """Shared state: fabric I/O, retriever, training helpers, model registry."""
 
+import fcntl
+import contextlib
+import hashlib
+import sqlite3
 import json
 import logging
 import os
@@ -7,6 +11,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.request
 import urllib.error
@@ -16,31 +21,73 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-FABRIC_DIR = Path(os.environ.get("FABRIC_DIR", Path.home() / "fabric"))
-HERMES_HOME = Path(os.environ.get("HERMES_HOME", "")) if os.environ.get("HERMES_HOME") else None
+# ── Profile-aware paths ────────────────────────────────────────────────────
+# Hermes sets HERMES_HOME to <root>/profiles/<name> when a non-default profile
+# is active.  Resolve every Hermes-owned path through state.hermes_home() so
+# separate profiles get separate memories (state, fabric, logs, registry).
+# An explicit FABRIC_DIR env var still wins — that is how you deliberately
+# share a fabric between profiles.
+#
+# hermes_home/profile_name/is_profile live in scripts/hermes_env.py — import
+# them from there (same pattern as fabric-retrieve.py) instead of duplicating
+# the resolution logic, so there is one source of truth for profile layout.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+try:
+    from hermes_env import hermes_home, profile_name, is_profile, fabric_dir
+except ImportError:
+    def hermes_home() -> Path:
+        env = os.environ.get("HERMES_HOME", "").strip()
+        return Path(env).expanduser() if env else Path.home() / ".hermes"
+
+    def profile_name() -> str:
+        home = hermes_home()
+        if home.parent.name == "profiles":
+            return home.name
+        text = str(home)
+        if ".hermes-" in text:
+            return text.split(".hermes-")[-1].rstrip("/")
+        return ""
+
+    def is_profile() -> bool:
+        return bool(profile_name())
+
+    def fabric_dir() -> Path:
+        env = os.environ.get("FABRIC_DIR", "").strip()
+        if env:
+            return Path(env).expanduser()
+        return hermes_home() / "fabric" if hermes_home() != Path.home() / ".hermes" else Path.home() / "fabric"
+
+
+HERMES_HOME = hermes_home()
 AGENT_NAME = os.environ.get("HERMES_AGENT_NAME", "")
 PLUGIN_DIR = Path(__file__).parent
 
-if not AGENT_NAME and HERMES_HOME and ".hermes-" in str(HERMES_HOME):
-    AGENT_NAME = str(HERMES_HOME).split(".hermes-")[-1].rstrip("/")
+if not AGENT_NAME and HERMES_HOME:
+    AGENT_NAME = profile_name()
+
+FABRIC_DIR = fabric_dir()
 
 # ── Shared regexes (used by hooks.py and scoring) ────────
 DECISION_RE = re.compile(
-    r"(?i)\b(decided|resolved|completed|fixed|deployed|shipped|reviewed|approved|rejected)\b"
+    r"(?i)\b(decided|resolved|completed|fixed|deployed|shipped|reviewed|approved|rejected|"
+    r"decidiu|resolvido|conclu[ií]do|corrigido|aprovado|rejeitado)\b"
 )
 OUTCOME_RE = re.compile(
-    r"(?i)(result:|outcome:|conclusion:|because|root cause|instead of|\d+%|\d+x)"
+    r"(?i)(result:|outcome:|conclusion:|because|root cause|instead of|"
+    r"resultado:|conclus[aã]o:|porque|causa raiz|\d+%|\d+x)"
 )
 COMPLETION_RE = re.compile(
-    r"(?i)\b(completed|finished|done|shipped|deployed|resolved|closed|merged|fixed)\b"
+    r"(?i)\b(completed|finished|done|shipped|deployed|resolved|closed|merged|fixed|"
+    r"conclu[ií]do|pronto|corrigido)\b"
 )
 
 # ── Session state ────────────────────────────────────────
 session_id = ""
 exchanges: list = []
+pending_events: list = []
 
 # ── Training job tracking ────────────────────────────────
-_JOB_FILE = (HERMES_HOME or Path.home()) / ".icarus-training-job.txt"
+_JOB_FILE = hermes_home() / ".icarus-training-job.txt"
 
 
 def _last_job_id():
@@ -54,7 +101,7 @@ def _save_job_id(jid):
 
 
 # ── Model registry ───────────────────────────────────────
-_REGISTRY_FILE = (HERMES_HOME or Path.home()) / ".icarus-models.json"
+_REGISTRY_FILE = hermes_home() / ".icarus-models.json"
 
 
 def _load_registry():
@@ -78,7 +125,7 @@ def list_models():
 
 
 # ── Retrieval telemetry ──────────────────────────────────
-_TELEMETRY_FILE = (HERMES_HOME or Path.home()) / ".icarus-telemetry.jsonl"
+_TELEMETRY_FILE = hermes_home() / ".icarus-telemetry.jsonl"
 
 # in-memory buffer for current session
 _recall_log: list = []
@@ -260,7 +307,7 @@ def build_brief():
 
 
 # ── Creative state ───────────────────────────────────────
-_STATE_FILE = (HERMES_HOME or Path.home()) / ".icarus-state.json"
+_STATE_FILE = hermes_home() / ".icarus-state.json"
 
 
 def load_creative():
@@ -303,10 +350,71 @@ def _parse_frontmatter_scalar(text, key):
         return ", ".join(str(v) for v in value)
     return str(value)
 
-def write_entry(entry_type, content, summary, tier="hot", tags="", platform="cli",
+def _token_set(text):
+    return {t for t in re.findall(r"[a-z0-9áéíóúãõç]{4,}", (text or "").lower())}
+
+
+def _find_duplicate(entry_type, summary, threshold=0.92):
+    """Return (id, path) of an existing fabric entry if summary overlap is high."""
+    if not FABRIC_DIR.exists() or not summary:
+        return None
+    incoming = _token_set(summary)
+    if len(incoming) < 4:
+        return None
+    for path in FABRIC_DIR.glob("*.md"):
+        try:
+            head = path.read_text("utf-8")[:2000]
+        except Exception:
+            continue
+        if f"type: {entry_type}" not in head and f'type: "{entry_type}"' not in head:
+            continue
+        id_m = re.search(r'(?m)^id:\s*["\']?([^\s"\']+)', head)
+        sum_m = re.search(r'(?m)^summary:\s*["\']?(.*)$', head)
+        if not id_m or not sum_m:
+            continue
+        other = _token_set(sum_m.group(1).strip().strip('"').strip("'"))
+        if not other:
+            continue
+        overlap = len(incoming & other) / max(len(incoming | other), 1)
+        if overlap >= threshold:
+            return id_m.group(1), path
+    return None
+
+
+def _find_duplicate_id(entry_type, summary, threshold=0.92):
+    found = _find_duplicate(entry_type, summary, threshold)
+    return found[0] if found else None
+
+
+def write_entry(entry_type, content, summary, *args, automatic=False, **kwargs):
+    """Serialize Fabric writes; normalize exact duplicates and cap auto capture."""
+    from .lifecycle import context
+    kwargs.setdefault("source_session_id", context.get())
+    FABRIC_DIR.mkdir(parents=True, exist_ok=True)
+    normalized = re.sub(r"\s+", " ", content).strip().casefold()
+    digest = hashlib.sha256((entry_type + "\0" + normalized).encode()).hexdigest()
+    with (FABRIC_DIR / '.icarus-write.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with contextlib.closing(sqlite3.connect(FABRIC_DIR / '.icarus-writes.sqlite3', timeout=30)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS writes (hash TEXT PRIMARY KEY,path TEXT,day TEXT,automatic INTEGER)')
+            row = db.execute('SELECT path FROM writes WHERE hash=?', (digest,)).fetchone()
+            if row and Path(row[0]).exists() and os.environ.get('ICARUS_WRITE_DUPLICATES') != '1':
+                return row[0]
+            today = datetime.now(timezone.utc).date().isoformat()
+            if automatic:
+                count = db.execute('SELECT count(DISTINCT path) FROM writes WHERE day=? AND automatic=1', (today,)).fetchone()[0]
+                if count >= int(os.environ.get('ICARUS_MAX_DAILY_ENTRIES', '12')):
+                    raise RuntimeError('Daily automatic capture budget reached')
+            path = _write_entry_unlocked(entry_type, content, summary, *args, **kwargs)
+            if path and Path(path).is_file():
+                db.execute('INSERT OR REPLACE INTO writes VALUES (?,?,?,?)', (digest, path, today, int(automatic)))
+            return path
+
+
+def _write_entry_unlocked(entry_type, content, summary, tier="hot", tags="", platform="cli",
                 status="", outcome="", review_of="", revises="", customer_id="",
                 assigned_to="", training_value="", verified="", evidence="",
-                source_tool="", artifact_paths=""):
+                source_tool="", artifact_paths="", duplicate_of="", source_session_id=""):
     """Write a fabric entry with full schema v1 fields. Returns the filepath."""
     FABRIC_DIR.mkdir(parents=True, exist_ok=True)
     now = datetime.now(timezone.utc)
@@ -326,7 +434,7 @@ def write_entry(entry_type, content, summary, tier="hot", tags="", platform="cli
     else:
         filename = f"{agent}-{entry_type}-{ts}-{suffix}.md"
 
-    sid = session_id or os.environ.get(
+    sid = source_session_id or session_id or os.environ.get(
         "FABRIC_SESSION_ID", f"sess-{now.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}")
     project_id = os.environ.get(
         "FABRIC_PROJECT_ID",
@@ -344,6 +452,16 @@ def write_entry(entry_type, content, summary, tier="hot", tags="", platform="cli
         f"project_id: {_yaml_scalar(project_id)}",
         f"session_id: {_yaml_scalar(sid)}",
     ]
+    found = None
+    if not duplicate_of:
+        found = _find_duplicate(entry_type, summary)
+        duplicate_of = (found[0] if found else "") or ""
+    if duplicate_of and os.environ.get("ICARUS_WRITE_DUPLICATES") != "1":
+        existing = str(found[1]) if found else ""
+        logger.info("icarus: skipped duplicate of %s", duplicate_of)
+        return existing or str(FABRIC_DIR)
+    if duplicate_of:
+        lines.append(f"duplicate_of: {_yaml_scalar(duplicate_of)}")
     if tags:
         lines.append(f"tags: {json.dumps([t.strip() for t in str(tags).split(',') if t.strip()])}")
     if status:
@@ -364,6 +482,8 @@ def write_entry(entry_type, content, summary, tier="hot", tags="", platform="cli
         lines.append(f"verified: {_yaml_scalar(verified)}")
     if evidence:
         lines.append(f"evidence: {_yaml_scalar(evidence)}")
+    if source_session_id:
+        lines.append(f"source_session_id: {_yaml_scalar(source_session_id)}")
     if source_tool:
         lines.append(f"source_tool: {_yaml_scalar(source_tool)}")
     if artifact_paths:
@@ -571,7 +691,14 @@ def _load_retriever():
         if p and p.exists():
             try:
                 import importlib.util
-                spec = importlib.util.spec_from_file_location("fabric_retrieve", str(p))
+                # The retriever has a relative import of ``parsing``. Loading it
+                # as a top-level module (``fabric_retrieve``) makes that import
+                # fail when the fallback ``from parsing`` is not on sys.path,
+                # silently degrading recall to read_recent. Keep it under this
+                # plugin package so Python resolves ``.parsing`` correctly.
+                package = __package__ or "icarus"
+                module_name = f"{package}.fabric_retrieve"
+                spec = importlib.util.spec_from_file_location(module_name, str(p))
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 mod.FABRIC_DIR = FABRIC_DIR
@@ -591,8 +718,15 @@ def recall(query, max_results=5, agent=None, project=None):
 
     _retriever.FABRIC_DIR = FABRIC_DIR
     try:
-        results = _retriever.retrieve(query, max_results=max_results, agent=agent, project=project)
-        return [{"score": score, **entry} for score, entry in results]
+        results = _retriever.retrieve(query, max_results=max_results * 2, agent=agent, project=project)
+        out = []
+        for score, entry in results:
+            if entry.get("duplicate_of"):
+                continue
+            out.append({"score": score, **entry})
+            if len(out) >= max_results:
+                break
+        return out
     except Exception as exc:
         logger.debug("icarus: retrieval error: %s", exc)
         return read_recent(agent, max_results)

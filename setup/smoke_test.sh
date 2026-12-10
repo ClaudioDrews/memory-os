@@ -42,7 +42,13 @@ check() {
     local label="$1"
     local cmd="$2"
     printf "  %-40s " "$label"
-    if eval "$cmd" >/dev/null 2>&1; then
+    # Run each check with pipefail disabled: the verdict is the last command's
+    # status, not the producer's. With pipefail on, a `producer | grep -q`
+    # pipeline races — grep -q exits at the first match and closes the pipe, the
+    # producer dies on SIGPIPE (141), and pipefail reports a failure on a
+    # correct install. Seen on `hermes plugins show icarus | grep -q 'Status:
+    # enabled'`: the same command passed by hand and failed inside this script.
+    if ( set +o pipefail; eval "$cmd" ) >/dev/null 2>&1; then
         printf "${GREEN}✅${NC}\n"
         PASS=$((PASS + 1))
     else
@@ -52,6 +58,38 @@ check() {
 }
 
 # ── Resolve env vars ─────────────────────────────────────────────────────────
+# The profile directory is not always ~/.hermes (named profiles live under
+# <root>/profiles/<name>), so honour HERMES_HOME instead of assuming the default.
+HERMES_HOME="${HERMES_HOME:-${HOME}/.hermes}"
+
+# Pick up the connection and embedding settings from the files setup.sh writes
+# (the Compose env file, then the profile .env), so the checks work without the
+# operator exporting them by hand. Values already in the environment always win.
+# Without this the Redis check failed with NOAUTH on an installer-created stack
+# — the password lives in the Compose env file.
+_load_profile_env() {
+    local file="$1" line key val
+    [ -f "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in \#*|"") continue ;; esac
+        key="${line%%=*}"; val="${line#*=}"
+        case "$key" in
+            REDIS_PASSWORD|QDRANT_API_KEY|COLLECTION_NAME|\
+            EMBEDDING_API_BASE|EMBEDDING_MODEL|EMBEDDING_DIMS|EMBEDDING_API_KEY)
+                if [ -z "$(printenv "$key" || true)" ]; then export "$key=$val"; fi
+                ;;
+            REDIS_HOST_PORT)
+                if [ -z "$(printenv REDIS_PORT || true)" ]; then export "REDIS_PORT=$val"; fi
+                ;;
+            QDRANT_HOST_PORT)
+                if [ -z "$(printenv QDRANT_PORT || true)" ]; then export "QDRANT_PORT=$val"; fi
+                ;;
+        esac
+    done < "$file"
+}
+_load_profile_env "${HERMES_HOME}/memory-os-compose.env"
+_load_profile_env "${HERMES_HOME}/.env"
+
 REDIS_HOST="${REDIS_HOST:-localhost}"
 REDIS_PORT="${REDIS_PORT:-6379}"
 REDIS_PASSWORD="${REDIS_PASSWORD:-}"
@@ -59,11 +97,14 @@ QDRANT_HOST="${QDRANT_HOST:-localhost}"
 QDRANT_PORT="${QDRANT_PORT:-6333}"
 QDRANT_API_KEY="${QDRANT_API_KEY:-}"
 COLLECTION_NAME="${COLLECTION_NAME:-knowledge_base}"
+EMBEDDING_DIMS="${EMBEDDING_DIMS:-4096}"
 
 echo "=== Memory OS Smoke Test ==="
 echo "  Redis:  ${REDIS_HOST}:${REDIS_PORT}"
 echo "  Qdrant: ${QDRANT_HOST}:${QDRANT_PORT}"
 echo "  Collection: ${COLLECTION_NAME}"
+echo "  Profile:    ${HERMES_HOME}"
+echo "  Embed dims: ${EMBEDDING_DIMS}"
 echo ""
 
 # ── 1. Infrastructure ────────────────────────────────────────────────────────
@@ -106,27 +147,14 @@ echo ""
 echo "── Icarus Plugin ──"
 
 check "Icarus plugin installed" \
-    "test -f ~/.hermes/plugins/icarus/__init__.py"
+    "test -f \"${HERMES_HOME}/plugins/icarus/__init__.py\""
 
 check "Icarus plugin loaded" \
-    "hermes plugins list 2>/dev/null | grep -q icarus"
+    "hermes plugins show icarus 2>/dev/null | grep -q 'Status: enabled'"
 
-# ── 3. Embedding ─────────────────────────────────────────────────────────────
-echo ""
-echo "── Embedding ──"
-
-check "Embedding produces 4096d vectors" \
-    "python3 << 'PYEOF'
-from qdrant_client import QdrantClient
-c = QdrantClient(host='${QDRANT_HOST}', port=${QDRANT_PORT},
-                 api_key='${QDRANT_API_KEY}' or None, https=False)
-points, _ = c.scroll('${COLLECTION_NAME}', limit=1, with_vectors=True)
-assert len(points) > 0, 'no points found in collection'
-assert len(points[0].vector['dense']) == 4096, \\
-    f'expected 4096 dims, got {len(points[0].vector[\"dense\"])}'
-PYEOF"
-
-# ── 4. Ingestion pipeline ────────────────────────────────────────────────────
+# ── 3. Ingestion pipeline ────────────────────────────────────────────────────
+# Runs before the embedding check: that check reads a stored vector, and on a
+# fresh install the collection is empty until something has been ingested.
 echo ""
 echo "── Ingestion Pipeline ──"
 
@@ -137,25 +165,52 @@ else
         "python3 scripts/test_ingestion.py"
 fi
 
+# ── 4. Embedding ─────────────────────────────────────────────────────────────
+echo ""
+echo "── Embedding ──"
+
+# Ask the configured embedding endpoint for a vector instead of reading a stored
+# one: the collection is empty on a fresh install (and the ingestion test above
+# cleans up after itself), so a points-based check reported a failure on a
+# correct stack.
+check "Embedding endpoint returns ${EMBEDDING_DIMS}d vectors" \
+    "python3 << 'PYEOF'
+import json, os, urllib.request
+
+base = (os.environ.get('EMBEDDING_API_BASE') or 'https://openrouter.ai/api/v1').rstrip('/')
+model = os.environ.get('EMBEDDING_MODEL') or 'qwen/qwen3-embedding-8b'
+dims = int(os.environ.get('EMBEDDING_DIMS') or 0)
+# host.docker.internal is how the worker reaches the host; from the host itself
+# the same endpoint is on localhost.
+base = base.replace('host.docker.internal', 'localhost')
+body = json.dumps({'model': model, 'input': 'memory-os smoke test'}).encode()
+req = urllib.request.Request(base + '/embeddings', data=body,
+                             headers={'Content-Type': 'application/json'})
+key = os.environ.get('EMBEDDING_API_KEY') or os.environ.get('OPENROUTER_API_KEY') or ''
+if key:
+    req.add_header('Authorization', 'Bearer ' + key)
+with urllib.request.urlopen(req, timeout=60) as resp:
+    data = json.load(resp)
+got = len(data['data'][0]['embedding'])
+assert got == dims, f'expected {dims} dims from {model}, got {got}'
+PYEOF"
+
 # ── 5. Cron jobs ─────────────────────────────────────────────────────────────
 echo ""
 echo "── Cron Jobs ──"
 
-check "Cron jobs active (≥3)" \
-    "python3 -c \"
-import subprocess, json
-out = subprocess.run(['hermes', 'cron', 'list'],
-                     capture_output=True, text=True).stdout
-# Count lines with '[active]'
-count = out.count('[active]')
-assert count >= 3, f'expected >=3 active cron jobs, got {count}'
-\""
+# setup.sh installs the hourly wiki watcher as a system crontab entry; extra
+# `hermes cron` jobs are an optional, documented alternative (setup/install.md).
+# Accept either so a clean install through the documented path is not reported
+# as a failure.
+check "Scheduled ingestion active (cron or timers)" \
+    "crontab -l 2>/dev/null | grep -qF '# memory-os wiki watcher' || systemctl --user list-timers --all 2>/dev/null | grep -q 'memoryos-'"
 
 # ── Summary ──────────────────────────────────────────────────────────────────
 echo ""
 echo "──────────────────────────────────────────"
 if [ "$QUICK_MODE" = true ]; then
-    echo "Result (quick mode): $PASS passed, $FAIL failed, 1 skipped"
+    echo "Result (quick mode): $PASS passed, $FAIL failed, 1 skipped (ingestion)"
 else
     echo "Result: $PASS passed, $FAIL failed"
 fi

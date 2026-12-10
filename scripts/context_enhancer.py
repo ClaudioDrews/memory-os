@@ -13,6 +13,7 @@ Usage:
 """
 
 import os
+from urllib.parse import urlsplit
 import sys
 import json
 import uuid
@@ -23,7 +24,7 @@ import requests
 import argparse
 import re
 import glob
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, NamedTuple, Optional, Tuple
 from pathlib import Path
 import time
 from datetime import datetime, timezone
@@ -39,16 +40,30 @@ if not OPENROUTER_KEY:
                 break
 
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
-COLLECTION = os.environ.get("QDRANT_COLLECTION", "knowledge_base")
+COLLECTION = os.environ.get("QDRANT_COLLECTION", os.environ.get("COLLECTION_NAME", "knowledge_base"))
 
+EMBEDDING_DIMS = int(os.environ.get("EMBEDDING_DIMS", "4096"))
 EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "qwen/qwen3-embedding-8b")
+EMBEDDING_API_BASE = os.environ.get(
+    "EMBEDDING_API_BASE", "https://openrouter.ai/api/v1"
+).strip().rstrip("/")
+EMBEDDING_API_KEY = os.environ.get("EMBEDDING_API_KEY", "").strip()
 TOP_K_DEFAULT = 3
 SCORE_THRESHOLD_DEFAULT = 0.55
+# RRF fusion scores are ranks, not cosine similarities. Never apply the cosine
+# threshold to hybrid/RRF hits — that discarded every real result (0.25–0.50)
+# and fell through to lexical search labeled as [qdrant].
 MAX_TEXT_LEN = 8000
-REQUEST_TIMEOUT = 10
+REQUEST_TIMEOUT = float(os.environ.get("EMBEDDING_REQUEST_TIMEOUT", "10"))
+EMBEDDING_REQUEST_RETRIES = max(
+    0, int(os.environ.get("EMBEDDING_REQUEST_RETRIES", "0"))
+)
 
 # FastEmbed BM25 config
 FASTEMBED_VENV = os.environ.get("FASTEMBED_VENV", "")
+SPARSE_QUERY_ENABLED = os.environ.get(
+    "ICARUS_SPARSE_QUERY_ENABLED", "1"
+).strip().lower() not in ("0", "false", "no", "off")
 
 # Default: use current Python if venv not configured
 _FASTEMBED_PYTHON = FASTEMBED_VENV if FASTEMBED_VENV else sys.executable
@@ -58,17 +73,18 @@ _FASTEMBED_SITEPKGS = os.environ.get(
 )
 BM25_MODEL = "Qdrant/bm25"
 
-# Lineage config
-LINEAGE_DB = os.environ.get(
-    "STATE_DB_PATH",
-    os.path.expanduser("~/.hermes/state.db")
-)
+# Lineage config (profile-aware)
+# Ensure the scripts dir is importable both when run standalone and when
+# imported as a package module (e.g. from the repo root in tests).
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from hermes_env import hermes_home, state_db, query_telemetry_log
+
+LINEAGE_DB = os.environ.get("STATE_DB_PATH", str(state_db()))
 
 # Telemetry config
-TELEMETRY_LOG = os.environ.get(
-    "TELEMETRY_LOG_PATH",
-    os.path.expanduser("~/.hermes/logs/query-telemetry.jsonl")
-)
+TELEMETRY_LOG = os.environ.get("TELEMETRY_LOG_PATH", str(query_telemetry_log()))
 TELEMETRY_MAX_BYTES = 10 * 1024 * 1024  # 10MB rotation
 
 # ─── Lineage Registration ───────────────────────────────────────────────────
@@ -180,29 +196,85 @@ def _strip_prompt_injection(text: str) -> str:
 
 # ─── Core ───────────────────────────────────────────────────────────────────
 
+class EmbeddingQueryResult(NamedTuple):
+    """Dense embedding plus a stable failure code for caller-visible fallback."""
+
+    vector: Optional[List[float]]
+    error: Optional[str]
+
+
+def _embedding_endpoint() -> str:
+    if EMBEDDING_API_BASE.endswith("/embeddings"):
+        return EMBEDDING_API_BASE
+    return f"{EMBEDDING_API_BASE}/embeddings"
+
+
+def _embedding_headers() -> Dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if urlsplit(EMBEDDING_API_BASE).hostname == "openrouter.ai":
+        if OPENROUTER_KEY:
+            headers["Authorization"] = f"Bearer {OPENROUTER_KEY}"
+            headers["HTTP-Referer"] = "https://hermes-agent.local"
+            headers["X-Title"] = "Icarus Context Enhancer"
+    elif EMBEDDING_API_KEY:
+        headers["Authorization"] = f"Bearer {EMBEDDING_API_KEY}"
+    return headers
+
+
+def embed_query_with_status(text: str) -> EmbeddingQueryResult:
+    """Generate a dense embedding through any OpenAI-compatible endpoint.
+
+    The call is deliberately synchronous: Icarus must finish retrieval before
+    Hermes sends the enriched prompt to the main LLM. Failures remain fail-open,
+    but the stable error code lets the hook make degraded retrieval visible to
+    the user instead of silently omitting semantic Wiki context.
+    """
+    if urlsplit(EMBEDDING_API_BASE).hostname == "openrouter.ai" and not OPENROUTER_KEY:
+        return EmbeddingQueryResult(None, "embedding_credentials_missing")
+
+    attempts = EMBEDDING_REQUEST_RETRIES + 1
+    error = "embedding_request_failed"
+    for attempt in range(attempts):
+        try:
+            resp = requests.post(
+                _embedding_endpoint(),
+                headers=_embedding_headers(),
+                json={
+                    "model": EMBEDDING_MODEL,
+                    "input": text[:MAX_TEXT_LEN],
+                    "dimensions": EMBEDDING_DIMS,
+                },
+                timeout=REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            vector = resp.json()["data"][0]["embedding"]
+            if not isinstance(vector, list) or len(vector) != EMBEDDING_DIMS:
+                raise ValueError("embedding response contains no vector")
+            return EmbeddingQueryResult(vector, None)
+        except requests.Timeout as exc:
+            error = "embedding_timeout"
+            print(
+                f"[CE-ERROR] Dense embedding attempt {attempt + 1}/{attempts} "
+                f"timed out: {exc}",
+                file=sys.stderr,
+            )
+        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as exc:
+            error = "embedding_request_failed"
+            print(
+                f"[CE-ERROR] Dense embedding attempt {attempt + 1}/{attempts} "
+                f"failed: {exc}",
+                file=sys.stderr,
+            )
+
+        if attempt + 1 < attempts:
+            time.sleep(min(0.25 * (2 ** attempt), 2.0))
+
+    return EmbeddingQueryResult(None, error)
+
+
 def embed_query(text: str) -> Optional[List[float]]:
-    """Generate dense embedding via OpenRouter qwen/qwen3-embedding-8b."""
-    if not OPENROUTER_KEY:
-        return None
-    try:
-        resp = requests.post(
-            "https://openrouter.ai/api/v1/embeddings",
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_KEY}",
-                "Content-Type": "application/json"
-            },
-            json={
-                "model": EMBEDDING_MODEL,
-                "input": text[:MAX_TEXT_LEN]
-            },
-            timeout=REQUEST_TIMEOUT
-        )
-        resp.raise_for_status()
-        return resp.json()["data"][0]["embedding"]
-    except Exception as e:
-        # Fail-open: log silently, return None
-        print(f"[CE-ERROR] Embedding dense failed: {e}", file=sys.stderr)
-        return None
+    """Backward-compatible dense embedding helper."""
+    return embed_query_with_status(text).vector
 
 
 def embed_query_sparse(text: str) -> Optional[Tuple[List[int], List[float]]]:
@@ -210,8 +282,20 @@ def embed_query_sparse(text: str) -> Optional[Tuple[List[int], List[float]]]:
     Generate sparse BM25 embedding via FastEmbed (subprocess in ai-lab venv).
     Query text passes via stdin — never embedded in a -c code string.
     Fail-open: if it fails, return None. Caller falls back to dense-only.
+
+    The resolved ``FASTEMBED_SITEPKGS`` is exported to the child explicitly.
+    The child reads it with ``os.environ[...]``, so leaving it unset (the normal
+    case — nothing in the installer sets it) made the child die with KeyError
+    and an empty stdout, which surfaced only as "Expecting value: line 1 column
+    1" here. The effect was silent: every query fell back to dense-only and
+    hybrid (BM25) retrieval never ran, on any install that did not export the
+    variable by hand.
     """
+    if not SPARSE_QUERY_ENABLED:
+        return None
     try:
+        child_env = dict(os.environ)
+        child_env["FASTEMBED_SITEPKGS"] = _FASTEMBED_SITEPKGS
         result = subprocess.run(
             [_FASTEMBED_PYTHON, "-c", """\
 import os, sys, json
@@ -223,8 +307,16 @@ sparse = list(model.embed([query]))[0]
 print(json.dumps({"indices": sparse.indices.tolist(), "values": sparse.values.tolist()}))
 """],
             input=text,
-            capture_output=True, text=True, timeout=15
+            capture_output=True, text=True, timeout=15, env=child_env
         )
+        if result.returncode != 0 or not result.stdout.strip():
+            # Surface the child's own diagnostics instead of a bare JSON error:
+            # without this the only symptom is "Expecting value: line 1 column 1".
+            detail = (result.stderr or "").strip().splitlines()
+            raise RuntimeError(
+                f"sparse embedding subprocess failed (rc={result.returncode}): "
+                f"{detail[-1] if detail else 'no output'}"
+            )
         data = json.loads(result.stdout.strip())
         return data["indices"], data["values"]
     except Exception as e:
@@ -247,7 +339,7 @@ def search_knowledge_base(
             # Hybrid: prefetch dense + prefetch sparse → RRF
             resp = requests.post(
                 f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                 json={
                     "prefetch": [
                         {"query": dense_vector, "using": "dense", "limit": top_k * 3},
@@ -264,7 +356,7 @@ def search_knowledge_base(
             # Fallback: dense-only (collections with compatible named vectors)
             resp = requests.post(
                 f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                 json={
                     "query": dense_vector,
                     "using": "dense",
@@ -281,13 +373,14 @@ def search_knowledge_base(
         points = raw_results if isinstance(raw_results, list) else raw_results.get("points", [])
         for r in points:
             score = r.get("score", 0)
-            if score < score_threshold:
+            if sparse_vector is None and score < score_threshold:
                 continue
             payload = r.get("payload", {})
             results.append({
                 "id": r.get("id", "unknown"),
                 "score": score,
                 "title": payload.get("title", "Untitled"),
+                "path": payload.get("file_path"),
                 "content_preview": _strip_prompt_injection((payload.get("text", "") or "")[:400]),
                 "source": payload.get("source", "unknown"),
                 "tags": payload.get("tags", [])
@@ -430,6 +523,30 @@ def sqlite_keyword_search(
 
 # ─── Fallback Wrapper ──────────────────────────────────────────────────────
 
+def _points_to_results(data, score_threshold, apply_threshold, top_k, fallback_level):
+    """Parse a Qdrant query/search JSON body into result dicts."""
+    raw_results = data.get("result", {})
+    points = raw_results if isinstance(raw_results, list) else raw_results.get("points", [])
+    results = []
+    for r in points:
+        score = r.get("score", 0)
+        if apply_threshold and score < score_threshold:
+            continue
+        payload = r.get("payload", {}) or {}
+        results.append({
+            "id": r.get("id", "unknown"),
+            "score": score,
+            "title": payload.get("title", "Untitled"),
+            "content_preview": _strip_prompt_injection((payload.get("text", "") or "")[:400]),
+            "source": payload.get("source", "unknown"),
+            "tags": payload.get("tags", []),
+            "fallback_level": fallback_level,
+        })
+        if len(results) >= top_k:
+            break
+    return results
+
+
 def search_with_fallback(
     dense_vector: Optional[List[float]] = None,
     sparse_vector: Optional[Tuple[List[int], List[float]]] = None,
@@ -450,13 +567,15 @@ def search_with_fallback(
     qdrant_latency_ms = 0.0
     t0 = time.perf_counter()
 
-    # Level 1 or 2: Qdrant (hybrid if sparse available, otherwise dense-only)
+    # Level 1 or 2: never send a null query (Qdrant may return arbitrary points).
     try:
+        if dense_vector is None:
+            raise ValueError("Dense embedding unavailable")
         t_q0 = time.perf_counter()
         if sparse_vector is not None:
             resp = requests.post(
                 f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                 json={
                     "prefetch": [
                         {"query": dense_vector, "using": "dense", "limit": top_k * 3},
@@ -473,7 +592,7 @@ def search_with_fallback(
         else:
             resp = requests.post(
                 f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                 json={
                     "query": dense_vector,
                     "using": "dense",
@@ -487,22 +606,38 @@ def search_with_fallback(
         resp.raise_for_status()
         qdrant_latency_ms = (time.perf_counter() - t_q0) * 1000
         data = resp.json()
-        results = []
-        raw_results = data.get("result", {})
-        points = raw_results if isinstance(raw_results, list) else raw_results.get("points", [])
-        for r in points:
-            score = r.get("score", 0)
-            if score < score_threshold:
-                continue
-            payload = r.get("payload", {})
-            results.append({
-                "id": r.get("id", "unknown"),
-                "score": score,
-                "title": payload.get("title", "Untitled"),
-                "content_preview": _strip_prompt_injection((payload.get("text", "") or "")[:400]),
-                "source": payload.get("source", "unknown"),
-                "tags": payload.get("tags", [])
-            })
+        # Hybrid uses RRF ranks; cosine threshold only applies to dense-only.
+        results = _points_to_results(
+            data,
+            score_threshold=score_threshold,
+            apply_threshold=(sparse_vector is None),
+            top_k=top_k,
+            fallback_level=fallback_level,
+        )
+
+        if not results and sparse_vector is not None and dense_vector is not None:
+            t_q2 = time.perf_counter()
+            resp = requests.post(
+                f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
+                headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
+                json={
+                    "query": dense_vector,
+                    "using": "dense",
+                    "limit": top_k,
+                    "with_payload": True,
+                },
+                timeout=REQUEST_TIMEOUT,
+            )
+            resp.raise_for_status()
+            qdrant_latency_ms = (time.perf_counter() - t_q2) * 1000
+            results = _points_to_results(
+                resp.json(),
+                score_threshold=score_threshold,
+                apply_threshold=True,
+                top_k=top_k,
+                fallback_level="dense-only",
+            )
+            fallback_level = "dense-only"
 
         if results:
             fallback_latency_ms = (time.perf_counter() - t0) * 1000
@@ -519,10 +654,10 @@ def search_with_fallback(
             try:
                 t_q2 = time.perf_counter()
                 resp = requests.post(
-                    f"{QDRANT_URL}/collections/{COLLECTION}/points/search",
-                    headers={"Content-Type": "application/json"},
+                    f"{QDRANT_URL}/collections/{COLLECTION}/points/query",
+                    headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                     json={
-                        "vector": dense_vector,
+                        "query": dense_vector,
                         "using": "dense",
                         "limit": top_k,
                         "with_payload": True,
@@ -590,7 +725,7 @@ def update_last_accessed_at(chunk_ids: list) -> None:
         now = datetime.now().astimezone().isoformat()
         requests.post(
             f"{QDRANT_URL}/collections/{COLLECTION}/points/payload",
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
             json={
                 "points": chunk_ids,
                 "payload": {"last_accessed_at": now},
