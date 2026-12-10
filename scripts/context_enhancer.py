@@ -56,7 +56,26 @@ if not OPENROUTER_KEY:
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 COLLECTION = os.environ.get("QDRANT_COLLECTION", os.environ.get("COLLECTION_NAME", "knowledge_base"))
 
-EMBEDDING_DIMS = int(os.environ.get("EMBEDDING_DIMS", "4096"))
+def _env_number(name: str, default, cast):
+    """Read a numeric environment variable without ever failing the import.
+
+    The profile .env is written by the installer and edited by hand: an empty
+    value (SESSION_SCORE_THRESHOLD=) reached float() at import, raised
+    ValueError and took semantic session search down with it. An unset
+    variable keeps its default in silence; an empty or invalid one keeps the
+    default and says so in one line.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return cast(raw)
+    except (TypeError, ValueError):
+        print(f"[CE-WARNING] {name}={raw!r} is not a valid number; using the default {default}", file=sys.stderr)
+        return default
+
+
+EMBEDDING_DIMS = _env_number("EMBEDDING_DIMS", 4096, int)
 EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "qwen/qwen3-embedding-8b")
 EMBEDDING_API_BASE = os.environ.get(
     "EMBEDDING_API_BASE", "https://openrouter.ai/api/v1"
@@ -71,19 +90,16 @@ SCORE_THRESHOLD_DEFAULT = 0.40
 # threshold to hybrid/RRF hits — that discarded every real result (0.25–0.50)
 # and fell through to lexical search labeled as [qdrant].
 MAX_TEXT_LEN = 8000
-REQUEST_TIMEOUT = float(os.environ.get("EMBEDDING_REQUEST_TIMEOUT", "10"))
+REQUEST_TIMEOUT = _env_number("EMBEDDING_REQUEST_TIMEOUT", 10.0, float)
 EMBEDDING_REQUEST_RETRIES = max(
-    0, int(os.environ.get("EMBEDDING_REQUEST_RETRIES", "0"))
+    0, _env_number("EMBEDDING_REQUEST_RETRIES", 0, int)
 )
 # Budget for one dense embedding call: every attempt and every backoff sleep
 # together. The installer writes EMBEDDING_REQUEST_TIMEOUT=30 with one retry,
 # so an endpoint that accepts the connection and never answers held every turn
 # for about a minute. The per-attempt timeout and the retry count stay upper
 # bounds inside this budget.
-try:
-    EMBEDDING_TOTAL_TIMEOUT = float(os.environ.get("EMBEDDING_TOTAL_TIMEOUT", "15"))
-except ValueError:
-    EMBEDDING_TOTAL_TIMEOUT = 15.0
+EMBEDDING_TOTAL_TIMEOUT = _env_number("EMBEDDING_TOTAL_TIMEOUT", 15.0, float)
 
 # FastEmbed BM25 config
 FASTEMBED_VENV = os.environ.get("FASTEMBED_VENV", "")
@@ -513,7 +529,7 @@ def search_knowledge_base(
 
 
 SESSION_COLLECTION = os.environ.get("SESSION_COLLECTION") or f"{COLLECTION}_sessions"
-SESSION_SCORE_THRESHOLD = float(os.environ.get("SESSION_SCORE_THRESHOLD", "0.40"))
+SESSION_SCORE_THRESHOLD = _env_number("SESSION_SCORE_THRESHOLD", 0.40, float)
 
 
 def search_sessions_semantic(
