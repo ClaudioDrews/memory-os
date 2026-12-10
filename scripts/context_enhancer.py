@@ -553,15 +553,22 @@ def search_sessions_semantic(
     """
     if not dense_vector:
         return []
+    # Archived points must never come back: the decay scanner only scans
+    # knowledge_base today, but a session point it ever archives would stay in
+    # recall. Qdrant takes one filter, so the current session and the archived
+    # condition share a single must_not list.
+    must_not = []
+    if exclude_session_id:
+        must_not.append({"key": "session_id", "match": {"value": exclude_session_id}})
+    must_not += NOT_ARCHIVED["must_not"]
     body = {
         "query": dense_vector,
         "using": "dense",
         "limit": top_k,
         "score_threshold": score_threshold,
         "with_payload": True,
+        "filter": {"must_not": must_not},
     }
-    if exclude_session_id:
-        body["filter"] = {"must_not": [{"key": "session_id", "match": {"value": exclude_session_id}}]}
     try:
         resp = requests.post(
             f"{QDRANT_URL}/collections/{SESSION_COLLECTION}/points/query",
