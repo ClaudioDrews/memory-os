@@ -213,9 +213,86 @@ STOP_WORDS |= {
     "mais", "menos", "muito", "também", "só", "me", "te", "lhe", "nosso", "nossa",
 }
 
+# Frequent general words. They appear in questions about anything ("em 30 dias
+# uteis", "o cliente pode comprar") and say nothing about what an entry is
+# about, so a match on one of them is not evidence for the gate. Accented and
+# unaccented spellings are both listed: tokenize() compares words as written.
+COMMON_WORDS = {
+    # time and quantity
+    "dia", "dias", "hoje", "ontem", "amanhã", "amanha", "semana", "semanas",
+    "mês", "mes", "meses", "ano", "anos", "hora", "horas", "minuto", "minutos",
+    "tempo", "vez", "vezes", "data", "datas", "segunda", "terça", "terca",
+    "quarta", "quinta", "sexta", "sábado", "sabado", "domingo", "feira",
+    "úteis", "uteis", "útil", "util", "número", "numero", "números", "numeros",
+    "valor", "valores", "preço", "preco", "custo", "custos", "total",
+    "quantidade", "muito", "muita", "muitos", "muitas", "pouco", "pouca",
+    "poucos", "poucas", "todo", "toda", "todos", "todas", "tudo", "nada",
+    "algum", "alguma", "alguns", "algumas", "nenhum", "nenhuma", "outro",
+    "outra", "outros", "outras", "mesmo", "mesma", "cada", "qualquer",
+    # people and generic things
+    "pessoa", "pessoas", "gente", "cliente", "clientes", "usuário", "usuario",
+    "usuários", "usuarios", "equipe", "time", "empresa", "empresas", "produto",
+    "produtos", "serviço", "servico", "serviços", "servicos", "coisa", "coisas",
+    "caso", "casos", "forma", "formas", "jeito", "modo", "maneira", "parte",
+    "partes", "ponto", "pontos", "lado", "tipo", "tipos", "exemplo", "exemplos",
+    "dúvida", "duvida", "dúvidas", "duvidas", "pergunta", "perguntas",
+    "resposta", "respostas", "problema", "problemas", "solução", "solucao",
+    "soluções", "solucoes", "tarefa", "tarefas", "trabalho", "trabalhos",
+    # generic verbs
+    "pode", "podem", "posso", "fazer", "faz", "feito", "feita", "usar", "usa",
+    "usado", "usada", "usando", "ter", "tem", "teve", "ficar", "fica", "ficou",
+    "dar", "dá", "dado", "ver", "vê", "vi", "dizer", "diz", "disse", "saber",
+    "sabe", "querer", "quer", "quero", "precisar", "precisa", "preciso",
+    "achar", "acha", "deixar", "deixa", "passar", "passa", "passou", "chegar",
+    "chega", "chegou", "começar", "começa", "começou", "terminar", "termina",
+    "terminou", "pedir", "pede", "pediu", "enviar", "envia", "enviado",
+    "receber", "recebe", "recebido", "comprar", "compra", "comprado",
+    "comprou", "vender", "vende", "vendido", "pagar", "paga", "pago",
+    "mostrar", "mostra", "ajudar", "ajuda", "tentar", "tenta", "tentou",
+    "funcionar", "funciona", "funcionou", "voltar", "volta", "voltou", "mudar",
+    "muda", "mudou", "colocar", "coloca", "colocou", "tirar", "tira", "tirou",
+    "pegar", "pega", "pegou", "manter", "continuar", "continua", "continuou",
+    # generic qualifiers
+    "bom", "boa", "bons", "boas", "ruim", "ruins", "melhor", "melhores",
+    "pior", "piores", "grande", "grandes", "pequeno", "pequena", "pequenos",
+    "pequenas", "novo", "nova", "novos", "novas", "velho", "velha", "primeiro",
+    "primeira", "último", "ultimo", "última", "ultima", "próximo", "proximo",
+    "próxima", "proxima", "anterior", "certo", "certa", "errado", "errada",
+    "diferente", "fácil", "facil", "difícil", "dificil", "importante",
+    "necessário", "necessario", "possível", "possivel", "atual",
+}
+COMMON_WORDS |= {
+    # time and quantity
+    "day", "days", "today", "yesterday", "tomorrow", "week", "weeks", "month",
+    "months", "year", "years", "hour", "hours", "minute", "minutes", "time",
+    "times", "date", "dates", "monday", "tuesday", "wednesday", "thursday",
+    "friday", "saturday", "sunday", "number", "numbers", "value", "values",
+    "price", "cost", "costs", "total", "amount", "many", "much", "few", "all",
+    "any", "some", "none", "other", "others", "same", "each", "every",
+    # people and generic things
+    "people", "person", "customer", "customers", "client", "clients", "user",
+    "users", "team", "company", "companies", "product", "products", "service",
+    "services", "thing", "things", "case", "cases", "way", "ways", "example",
+    "examples", "question", "questions", "answer", "answers", "problem",
+    "problems", "solution", "solutions", "task", "tasks", "work",
+    # generic verbs
+    "need", "needs", "want", "wants", "make", "made", "use", "used", "using",
+    "get", "got", "know", "think", "see", "look", "say", "said", "tell",
+    "told", "ask", "asked", "give", "gave", "take", "took", "keep", "kept",
+    "find", "found", "buy", "bought", "sell", "sold", "pay", "paid", "send",
+    "sent", "receive", "received", "show", "help", "try", "tried", "change",
+    "changed", "start", "started", "stop", "stopped", "end", "ended",
+    # generic qualifiers
+    "good", "bad", "best", "worse", "worst", "big", "small", "new", "old",
+    "first", "last", "next", "previous", "right", "wrong", "different",
+    "easy", "hard", "important", "possible", "current",
+}
+
 # Relevance gate: an entry is returned only when the query's own words appear
-# in it (text, summary or tags). Recency, agent, type and project bonuses rank
-# relevant entries; they no longer make an unrelated entry relevant.
+# in it (text, summary or tags), and enough of them are evidence. A common
+# word (COMMON_WORDS) or a word most entries share (see _shared_tokens) is
+# not evidence. Recency, agent, type and project bonuses rank relevant
+# entries; they no longer make an unrelated entry relevant.
 MIN_MATCHES_SHORT = 1   # queries with up to 3 content words
 MIN_MATCHES_LONG = 2    # longer queries
 
@@ -236,20 +313,47 @@ def tokenize(text):
     return words - STOP_WORDS
 
 
-def match_count(entry, query_tokens):
-    """Query words found in the entry's text, summary or tags."""
+def _entry_tokens(entry):
+    """Content tokens of an entry's text, summary, title and tags."""
     text = f"{entry.get('_body', '')} {entry.get('summary', '')} {entry.get('title', '') or ''}"
     tokens = tokenize(text)
     for t in _as_list(entry.get("tags", [])):
         tokens |= tokenize(str(t))
-    return len(query_tokens & tokens)
+    return tokens
 
 
-def is_relevant(entry, query_tokens):
+def match_count(entry, query_tokens):
+    """Query words found in the entry's text, summary or tags."""
+    return len(query_tokens & _entry_tokens(entry))
+
+
+def _shared_tokens(entries):
+    """Words that most entries of the fabric contain.
+
+    A word every entry has ("servidor" in a fabric about servers) cannot say
+    which entry answers the query, so a match on it is not evidence. With a
+    single entry there is nothing to tell apart, so nothing is shared.
+    """
+    counts = {}
+    for entry in entries:
+        for token in _entry_tokens(entry):
+            counts[token] = counts.get(token, 0) + 1
+    return {token for token, count in counts.items() if count > 1 and count * 2 > len(entries)}
+
+
+def is_relevant(entry, query_tokens, shared_tokens=None):
+    """True when enough of the query's words are evidence for this entry.
+
+    ``shared_tokens`` are the words most entries of the fabric contain (see
+    ``_shared_tokens``); they are not evidence either.
+    """
     if not query_tokens:
         return False
     needed = MIN_MATCHES_SHORT if len(query_tokens) <= 3 else MIN_MATCHES_LONG
-    return match_count(entry, query_tokens) >= needed
+    matched = (query_tokens & _entry_tokens(entry)) - COMMON_WORDS
+    if shared_tokens:
+        matched -= shared_tokens
+    return len(matched) >= needed
 
 
 def _ngrams(tokens, n):
@@ -500,7 +604,8 @@ def retrieve(query, max_results=5, max_tokens=2000, agent=None, project=None):
         scored.sort(key=lambda x: x[0], reverse=True)
 
     # Keep only entries that share the query's words (see is_relevant).
-    scored = [(s, e) for s, e in scored if s > 0 and is_relevant(e, query_tokens)]
+    shared_tokens = _shared_tokens(entries)
+    scored = [(s, e) for s, e in scored if s > 0 and is_relevant(e, query_tokens, shared_tokens)]
 
     # Deduplicate
     deduped_entries = deduplicate([e for _, e in scored])
