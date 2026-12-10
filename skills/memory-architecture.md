@@ -57,7 +57,7 @@ curl -s -X PUT http://localhost:6333/collections/knowledge_base \
 
 | Step | Component | Details |
 |------|-----------|---------|
-| Dense embedding | Qwen3-Embedding-8B via OpenRouter | 4096 dimensions, 32K context, $0.01/1M tokens |
+| Dense embedding | Qwen3-Embedding-8B via OpenRouter | 4096 dimensions, 41K context, $0.01/1M tokens |
 | Sparse embedding | FastEmbed BM25 (local) | Runs in-process, no API call |
 | Queue | Redis (ARQ) | Async job queue for ingestion |
 | Worker | Docker (ARQ Worker) | Processes embedding + Qdrant upsert |
@@ -70,7 +70,7 @@ Three places must agree on `EMBEDDING_DIMS`:
 2. `embedding.py` default → `4096`
 3. Qdrant collection `vectors.dense.size` → `4096`
 
-If they mismatch, OpenRouter truncates via Matryoshka (if you pass `dimensions: 1024`) or Qdrant rejects vectors silently. Always verify all three after any config change.
+If they mismatch, OpenRouter truncates via Matryoshka (if you pass `dimensions: 1024`) or Qdrant rejects vectors silently. Always verify all three after any config change. At query time a vector of the wrong size is rejected with HTTP 400, and the enhancer prints one warning naming the collection and the configured model.
 
 **Batch embeddings aggressively.** OpenRouter's `/v1/embeddings` endpoint accepts arrays. Sending 50 texts per request (instead of 1) reduces total time from ~4 hours to ~30-40 minutes for 30K items.
 

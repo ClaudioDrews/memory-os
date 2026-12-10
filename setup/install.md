@@ -367,8 +367,12 @@ scheduled by hand. The worker indexes past conversations by itself every
 it, redacts common secret formats and stores each exchange with dense and BM25
 vectors in the Qdrant collection `<COLLECTION_NAME>_sessions`. Icarus searches
 it with the query's embedding and injects matches as `[sessions]` lines marked
-`semantic`, next to the keyword (FTS5) matches. An exchange is indexed once a
-newer message follows it or 10 minutes after its last reply. Settings, in the
+`semantic`, next to the keyword (FTS5) matches. An exchange is indexed once it
+is closed: a later user message follows a reply in its session, or its last
+message is 10 minutes old. One that settles without a reply waits for it (up to
+`SESSION_INDEX_ORPHAN_TTL_SECONDS`, 7 days), so a late answer is indexed with
+its question; an edited reply replaces the stale copy, and a conversation
+deleted, hidden or archived in Hermes leaves the index. Settings, in the
 Compose env: `SESSION_INDEX_ENABLED` (1; 0 turns it off),
 `SESSION_INDEX_SETTLE_SECONDS` (600), `SESSION_INDEX_MAX_PER_RUN` (200). In
 the profile `.env`: `SESSION_SCORE_THRESHOLD` (the cosine an exchange needs
@@ -590,8 +594,8 @@ Check: the configured embedding endpoint and its required credential are set,
 `context_enhancer.py` can import, and the gateway was restarted after
 `hooks.py` or embedding environment changes.
 
-Two failure modes worth checking first, because both degrade silently to
-lexical-only retrieval instead of reporting an error:
+Two failure modes worth checking first, because both degrade without
+stopping the turn: the hook injects a warning and the detail is in the log:
 
 - `EMBEDDING_API_BASE` must be reachable **from the host**. `host.docker.internal`
   is a Docker-only name: inside the worker container `extra_hosts` maps it, on
@@ -602,8 +606,9 @@ lexical-only retrieval instead of reporting an error:
   'host.docker.internal'` and `[CE-FALLBACK] ... falling back to lexical`.
 - The BM25 query embedding runs as a subprocess that needs `fastembed`
   importable. If sparse embedding fails, the hook logs
-  `[CE-ERROR] Embedding sparse failed: ...` and answers come from dense-only
-  search — hybrid search never runs. Check by hand:
+  `[CE-ERROR] Embedding sparse failed: ...`, the hook injects
+  `hybrid_search_unavailable`, and answers come from dense-only search —
+  hybrid search never runs. Check by hand:
   `python3 -c "import fastembed"`.
 
 ### Answers do not reflect an edited wiki file

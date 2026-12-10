@@ -12,7 +12,7 @@ The default embedding model is **Qwen3-Embedding-8B** for four reasons:
 1. **Multilingual** — strong performance across 50+ languages, including Portuguese, Spanish, and other non-English content common in real-world agent use
 2. **Quality** — 4096-dimensional embeddings with high semantic fidelity; consistently ranks near the top of the MTEB leaderboard
 3. **Speed** — fast inference at 8B parameters, suitable for hourly ingestion pipelines without bottlenecking the ARQ worker
-4. **Cost** — affordable via OpenRouter ($0.025/1M tokens at time of writing); a full wiki re-index costs cents, not dollars
+4. **Cost** — affordable via OpenRouter ($0.01/1M tokens, the list price in December 2026); a full wiki re-index costs cents, not dollars
 
 Users can switch to any OpenAI-compatible embedding API by setting `EMBEDDING_API_BASE` and `EMBEDDING_MODEL` in `.env`. If changing models, ensure `EMBEDDING_DIMS` matches both the new model's output and the Qdrant collection schema.
 
@@ -32,7 +32,7 @@ All knowledge that benefits from semantic search — wiki pages, session transcr
 ```
 1. Hybrid: dense (4096d cosine) + sparse (BM25) → RRF fusion
 2. Dense-only: if sparse fails → pure vector search
-3. Lexical: if Qdrant offline → markdown file search in vault
+3. Lexical: if Qdrant or the embedding endpoint is down → markdown file search in vault
 4. SQLite: if vault inaccessible → keyword search in lineage table
 5. None: all exhausted → return empty (fail-open)
 ```
@@ -56,7 +56,7 @@ All knowledge that benefits from semantic search — wiki pages, session transcr
 
 | Mechanism | Schedule | What it does |
 |-----------|----------|--------------|
-| **Decay scanner** | Weekly | Archives AI-generated points with low importance and high age. Exempts human-generated content and high-importance (>0.7) points. Formula: `decay_score = exp(-ln(2) * age_days / half_life)` |
+| **Decay scanner** | Weekly | Archives AI-generated points with low importance and high age. Exempts human-generated content and high-importance (>0.7) points, and lists the stale vault points in `logs/decay_vault_alerts.json` for manual review. Formula: `decay_score = exp(-ln(2) * age_days / half_life)` |
 | **Semantic dedup** | Monthly | Merges near-duplicate points (cosine > 0.92). Tags union, priority by source_type. |
 
 ## Context injection (Icarus enhancement)
@@ -98,6 +98,6 @@ Qdrant upsert (with dedup check)
 
 - **Named vectors are mandatory in Qdrant 1.17+:** `upsert` requires `"vector": {"dense": vec}`, plain vectors are rejected silently
 - **`AsyncQdrantClient.search()` doesn't exist in qdrant-client 1.18:** Use REST API `POST /collections/{name}/points/search`
-- **Embedding dimension mismatch is silent:** If env says 1024 but collection is 4096, OpenRouter truncates via Matryoshka — vectors are valid but degraded
+- **Embedding dimension mismatch:** a query whose vector size differs from the collection's is rejected by Qdrant with HTTP 400, and the enhancer prints one warning naming the collection and the configured model and dims. Keep `EMBEDDING_DIMS` equal to the collection's size
 - **Decay scanner is inert without payload metadata:** Requires `importance_score`, `last_accessed_at`, `confidence_score` in point payloads. Missing → all points get `decay_score=1.0` → nothing archived
 - **Isolate persona/relational collections from decay/dedup** — they preserve temporal variation

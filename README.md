@@ -15,24 +15,25 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 
 ## What's New in v0.4.0
 
-**Memory OS now does what this README says.** A line-by-line review of the README against the code found promises the code did not keep; v0.4.0 keeps them. Full record: [docs/validation/v0.4.0.summary.md](docs/validation/v0.4.0.summary.md).
+**Memory OS now does what this README says.** A line-by-line review of the README against the code found promises the code did not keep; v0.4.0 keeps them. An independent check of the release found more; they are fixed on this branch and listed at the end of the record. Full record: [docs/validation/v0.4.0.summary.md](docs/validation/v0.4.0.summary.md).
 
-- **Semantic search across your conversations.** Conversations were only searched by keyword. The worker now indexes each exchange of the Hermes session history in Qdrant every 10 minutes (secrets redacted), and recall finds a past conversation from a question worded differently. In the tests, five reworded questions in Portuguese and English each found their conversation; keyword search found none.
-- **Relevance gates on every source.** An unrelated question no longer pulls Fabric entries (the v0.3.0 known limit) or wiki chunks: Fabric needs the question's words, wiki and conversation results need a cosine threshold, and lexical fallback runs only when Qdrant is down. Thresholds are set per embedding model.
-- **Structured facts work out of the box.** `setup.sh` installs and selects Hermes' holographic fact provider (it left Hermes core in v1.0), with facts extracted from what you state. Facts whose trust fell below 0.3 are not injected.
+- **Semantic search across your conversations.** Conversations were only searched by keyword. The worker now indexes the Hermes session history in Qdrant every 10 minutes: each user message with the replies that follow it, closed when a later user message follows a reply or 10 minutes after its last message, with secrets in known formats redacted from the text and the title. A reply that arrives after its exchange settled is indexed with its question, an edited reply replaces the stale copy, and a conversation deleted, hidden or archived in Hermes leaves the index. Recall finds a past conversation from a question worded differently, next to the keyword matches.
+- **Relevance gates on every source.** An unrelated question no longer pulls Fabric entries (the v0.3.0 known limit) or wiki chunks: a Fabric entry needs the question's specific words — a common word, or one most entries of the fabric share, is not evidence — wiki and conversation results need a cosine threshold in every search mode, and the lexical fallback runs when Qdrant or the embedding endpoint is down. The installer writes the thresholds measured for the configured embedding model.
+- **Structured facts work out of the box.** `setup.sh` installs and selects Hermes' holographic fact provider (it left Hermes core in v1.0) with automatic extraction enabled. Facts whose trust fell below 0.3 are not injected.
 - **The creative block reaches the agent** on each session's first turn, even when the first message has no content words; before, nothing loaded it. It is built from Icarus' state file (`.icarus-state.json` in the Hermes home), which is also written out as `CREATIVE.md` at the end of each session — the block is not read from that file.
-- **Decay works.** The weekly decay scan and a monthly near-duplicate report are scheduled; archived chunks leave recall; recalling a chunk resets its age.
-- **Install fixes.** On a machine where Hermes had not created `state.db` yet, the installer made a copy of an old Hermes schema that Hermes v1.0 refused; it now leaves Hermes' tables to Hermes and repairs a file broken that way. The worker runs as your user, so it can read `~/.hermes` whatever your UID.
+- **Decay, within what the documented flow writes.** The weekly decay scan and a monthly near-duplicate report are scheduled; archived chunks leave recall; recalling a chunk resets its age. The scan archives AI-generated points only: every vault page is stored as `source_type=human` and is never archived automatically, so on a documented install the weekly run lists the vault points that went stale in `logs/decay_vault_alerts.json` (under the Hermes home) for manual review instead of removing anything.
+- **Install fixes.** On a machine where Hermes had not created `state.db` yet, the installer made a copy of an old Hermes schema that Hermes v1.0 refused; it now leaves Hermes' tables to Hermes and runs `hermes sessions repair` on a file that does not open cleanly (that repair path was not exercised in the tests). The worker runs as your user, so it can read `~/.hermes` whatever your UID. The installer stops when the `hermes` CLI is not on the PATH, because Icarus, the facts provider, that repair and the gateway all need it.
 - **Use a multilingual local embedding model.** `nomic-embed-text` could not tell related from unrelated Portuguese text; the local one-liner now uses `qwen3-embedding:0.6b`.
 
-**How it was tested.** 109 offline tests, and on a disposable container with Hermes v1.0.0 and local embeddings: a clean install (23 passed, 0 failed), a re-run, conversations imported through Hermes, nine recall questions (six found the right item, three unrelated ones got nothing), archived and decay checks, and the scheduled scripts run exactly as cron runs them.
+**How it was tested.** The offline suite (`python scripts/test_offline.py`): 263 unittest cases under `tests/` and the standalone suites. On a clean Ubuntu 24.04 VM with Hermes v1.0.0 and local embeddings, installed from this branch: a first installer run with `hermes` off the PATH (22 passed, 0 failed, 3 warnings: Icarus, the facts provider and the gateway skipped, success reported anyway) and a second run with it on the PATH (24 passed, 0 failed, 0 warnings, nothing duplicated); conversations imported through Hermes and indexed by the worker; recall questions worded differently from the conversations; an archived point leaving recall; the decay scanner run the way cron runs it. An independent check of that run then found defects the release's own record had missed — a settled exchange dropped with a late reply, unredacted secrets, a lexical fallback that searched a directory that does not exist, a decay scan that never archived a vault point, an unauthenticated Qdrant, and others. They are fixed on this branch with one regression test each, and those fixes were checked by the offline suite only: they were not re-run on a VM.
 
 **Known limits.**
 - Not tested with a live agent answering from the recalled context.
-- Semantic recall also brings near subjects: a firewall question about the file server recalled the backup conversation.
-- A short first message such as a greeting can score just above the threshold and get context injected.
+- Automatic fact extraction (`auto_extract`) was not measured.
+- Near subjects score high: with `qwen3-embedding:0.6b` a firewall question about the file server scored 0.45–0.50 against the backup conversation and its wiki page; the conversation gate (0.61) keeps the conversation out, the wiki gate (0.45) does not.
+- The thresholds come from a small probe set. With `qwen3-embedding:0.6b` the conversation gate (0.61) sits between the highest unrelated hit (0.60) and the lowest related one (0.62) seen in live sessions, a thin margin; shorter conversations score lower — the release's own probe set had related pairs at 0.41–0.60 — and that gate filters them out.
 - Each indexed exchange costs one embedding call: free locally, billed with OpenRouter.
-- `setup.sh` does not compare `EMBEDDING_DIMS` with an existing collection, and keeps existing thresholds when you switch models (see the install guide).
+- `setup.sh` does not compare `EMBEDDING_DIMS` with an existing collection: after switching embedding models Qdrant rejects every query until you delete the collection or set a new `COLLECTION_NAME`, and the enhancer prints why instead of returning nothing. A re-run does replace the thresholds with the ones measured for the new model (see the install guide).
 
 ---
 
@@ -158,7 +159,7 @@ Compatible with any LLM provider Hermes supports — OpenRouter, OpenAI, Anthrop
 
 `post_llm_call` + `on_session_end` → automatic learning extraction and capture
 
-Each source is gated by relevance thresholds. Per-session deduplication prevents the same context from appearing twice. A social-closer filter skips trivial messages entirely. No padding. No firehose. The LLM gets exactly what it needs — nothing more.
+Each source is gated by relevance thresholds. Per-session deduplication prevents the same context from appearing twice. A social-closer filter skips the Qdrant, session and fact searches for trivial messages. No padding. No firehose. The LLM gets exactly what it needs — nothing more.
 
 ---
 
@@ -207,17 +208,28 @@ Ground Truth rules that make the agent use what was recalled.
 
 | | Memory OS | mem0 (open source) | Zep / Graphiti | Letta |
 |---|---|---|---|---|
-| Runs fully on your machine | ✓ | ✓ | ✓ (Graphiti) | ✓ |
+| Runs fully on your machine | ✓ | ✓ ¹ | ✓ (Graphiti) ² | ✓ |
 | No memory subscription | ✓ | ✓ | ✓ (Graphiti) | ✓ |
-| Hermes memory provider | Plugin (Icarus) + holographic provider | ✓ | ✗ | ✗ |
-| Recalls conversations, facts, notes and a wiki together | ✓ | ✗ | ✗ | ✗ |
-| Self-curating wiki | ✓ (with Vault Curator) | ✗ | ✗ | ✗ |
-| Decay + archival of generated memory | ✓ | ✗ | ✗ | ✗ |
+| Hermes memory provider | Plugin (Icarus) + holographic provider | ✓ (plugin catalog) | ✓ (community plugin) | ✗ (not in the catalog; a third-party plugin exists) |
+| Recalls conversations, facts, notes and a wiki together | ✓ | ✗ | ✗ | ✗ ³ |
+| Self-curating wiki | ✓ (with Vault Curator) | ✗ | ✗ | ✗ ³ |
+| Decay + archival of generated memory | ✓ | Partial ⁴ | ✗ | ✗ |
 | **Ground Truth hierarchy** | **✓** | **✗** | **✗** | **✗** |
 
-Sources, checked in December 2026: [mem0 self-hosted MCP](https://pypi.org/project/mem0-open-mcp/),
+¹ mem0's open-source library works out of the box with OpenAI as its LLM and
+embedder; point both at Ollama to keep everything on your machine.
+² Graphiti needs a graph database (Neo4j, FalkorDB or Amazon Neptune).
+³ Letta has MemFS, a git-backed memory filesystem the agent edits, and
+background "dreaming" that consolidates memory; neither is a wiki layer
+recalled together with conversations and facts.
+⁴ mem0's open-source library has memory expiration; memory decay is a
+Platform (paid) feature.
+
+Sources, checked in December 2026: [mem0 open-source configuration](https://docs.mem0.ai/open-source/configuration),
+[mem0 memory expiration](https://docs.mem0.ai/platform/features/memory-expiration),
 [Letta self-hosting](https://docs.letta.com/self-hosting),
-[Zep CE deprecation](https://help.getzep.com/ce-deprecation-notice), [Graphiti](https://github.com/getzep/graphiti).
+[Zep FAQ](https://help.getzep.com/faq), [Graphiti](https://github.com/getzep/graphiti),
+[Hermes plugin marketplace: Graphiti](https://hermes-agent.nousresearch.com/marketplace/graphiti).
 
 ---
 

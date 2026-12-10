@@ -9,6 +9,12 @@ falls back to 0.40 when the variable is not set at all.
 D22: the README said CREATIVE.md reaches the agent. The block is built from
 Icarus' state file (.icarus-state.json); CREATIVE.md is written from that
 state at the end of each session and nothing reads it back.
+
+The other classes guard the README, the guides and the layer notes against
+statements an independent check of v0.4.0 found unsupported: what the
+conversation index stores, when the lexical fallback runs, what the decay scan
+archives, how the install was tested, the comparison with mem0, Zep and Letta,
+the Hermes version, and the embedding price and context.
 """
 import inspect
 import json
@@ -28,6 +34,11 @@ from icarus import hooks, state  # noqa: E402
 INSTALL = (ROOT / 'setup' / 'install.md').read_text(encoding='utf-8')
 SETUP = (ROOT / 'setup.sh').read_text(encoding='utf-8')
 README = (ROOT / 'README.md').read_text(encoding='utf-8')
+QUICKSTART = (ROOT / 'QUICKSTART.md').read_text(encoding='utf-8')
+ICARUS_README = (ROOT / 'icarus' / 'README.md').read_text(encoding='utf-8')
+QDRANT_LAYER = (ROOT / 'layers' / '05-qdrant.md').read_text(encoding='utf-8')
+ARCHITECTURE_SKILL = (ROOT / 'skills' / 'memory-architecture.md').read_text(encoding='utf-8')
+V040_SUMMARY = (ROOT / 'docs' / 'validation' / 'v0.4.0.summary.md').read_text(encoding='utf-8')
 
 
 def conversation_index_paragraph(text):
@@ -57,6 +68,11 @@ def code_default():
     if out.returncode != 0:
         raise AssertionError('context_enhancer did not import:\n' + out.stderr)
     return out.stdout.strip().splitlines()[-1]
+
+
+def count_tests():
+    """The number of cases `python -m unittest discover -s tests` finds."""
+    return unittest.defaultTestLoader.discover(str(ROOT / 'tests')).countTestCases()
 
 
 class SessionThresholdDocTests(unittest.TestCase):
@@ -120,6 +136,151 @@ class CreativeBlockDocTests(unittest.TestCase):
                 block = hooks._creative_context()
         self.assertIn('state question', block)
         self.assertNotIn('file question', block)
+
+
+class ReadmeV040Tests(unittest.TestCase):
+    """The v0.4.0 list describes what the code does."""
+
+    def bullet(self, prefix):
+        return next(line for line in readme_v040().splitlines() if line.startswith(prefix))
+
+    def test_conversation_index_bullet(self):
+        line = self.bullet('- **Semantic search across your conversations.**')
+        self.assertNotIn('indexes each exchange', line)
+        self.assertNotIn('keyword search found none', line)
+        for phrase in ('each user message with the replies that follow it',
+                       'redacted from the text and the title',
+                       'after its exchange settled',
+                       'an edited reply replaces the stale copy',
+                       'leaves the index'):
+            self.assertIn(phrase, line)
+
+    def test_relevance_bullet(self):
+        line = self.bullet('- **Relevance gates on every source.**')
+        self.assertNotIn('lexical fallback runs only when Qdrant is down', line)
+        for phrase in ('a common word', 'in every search mode',
+                       'when Qdrant or the embedding endpoint is down'):
+            self.assertIn(phrase, line)
+
+    def test_facts_bullet_does_not_promise_extraction(self):
+        line = self.bullet('- **Structured facts work out of the box.**')
+        self.assertNotIn('extracted from what you state', line)
+        self.assertIn('automatic extraction enabled', line)
+
+    def test_decay_bullet(self):
+        section = readme_v040()
+        self.assertNotIn('**Decay works.**', section)
+        line = self.bullet('- **Decay, within what the documented flow writes.**')
+        for phrase in ('source_type=human', 'never archived automatically',
+                       'logs/decay_vault_alerts.json'):
+            self.assertIn(phrase, line)
+
+    def test_install_bullet(self):
+        line = self.bullet('- **Install fixes.**')
+        for phrase in ('hermes sessions repair', 'not exercised in the tests',
+                       'not on the PATH'):
+            self.assertIn(phrase, line)
+
+    def test_how_it_was_tested(self):
+        section = readme_v040()
+        for stale in ('109 offline tests', 'run exactly as cron runs them',
+                      'nine recall questions'):
+            self.assertNotIn(stale, section)
+        tested = section[section.index('**How it was tested.**'):
+                         section.index('**Known limits.**')]
+        self.assertIn('the decay scanner run the way cron runs it', tested)
+        self.assertIn('not re-run on a VM', tested)
+        documented = re.search(r': (\d+) unittest cases under `tests/`', tested)
+        self.assertIsNotNone(documented, tested)
+        self.assertEqual(int(documented.group(1)), count_tests(),
+                         'update the test count in README.md')
+
+    def test_known_limits(self):
+        section = readme_v040()
+        self.assertNotIn('keeps existing thresholds when you switch models', section)
+        self.assertNotIn('A short first message such as a greeting', section)
+        self.assertIn('a thin margin', section)
+        self.assertIn('Automatic fact extraction (`auto_extract`) was not measured.', section)
+
+
+class ReadmeFlowTests(unittest.TestCase):
+    def test_social_closer_sentence(self):
+        self.assertNotIn('A social-closer filter skips trivial messages entirely.', README)
+        self.assertIn('skips the Qdrant, session and fact searches for trivial messages', README)
+
+
+class ComparisonTableTests(unittest.TestCase):
+    """The comparison with mem0, Zep and Letta, checked against their docs in December 2026."""
+
+    def row(self, label):
+        return next(line for line in README.splitlines() if line.startswith(f'| {label} |'))
+
+    def test_dead_and_third_party_links_are_gone(self):
+        self.assertNotIn('help.getzep.com/ce-deprecation-notice', README)
+        self.assertNotIn('pypi.org/project/mem0-open-mcp', README)
+        for url in ('https://docs.mem0.ai/open-source/configuration',
+                    'https://docs.mem0.ai/platform/features/memory-expiration',
+                    'https://help.getzep.com/faq',
+                    'https://hermes-agent.nousresearch.com/marketplace/graphiti'):
+            self.assertIn(url, README)
+
+    def test_hermes_memory_provider_row(self):
+        row = self.row('Hermes memory provider')
+        self.assertIn('✓ (plugin catalog)', row)
+        self.assertIn('✓ (community plugin)', row)
+        self.assertIn('not in the catalog', row)
+
+    def test_decay_row(self):
+        self.assertIn('Partial', self.row('Decay + archival of generated memory'))
+
+    def test_notes_cover_the_caveats(self):
+        for phrase in ('MemFS', 'memory expiration', 'Neo4j'):
+            self.assertIn(phrase, README)
+
+
+class GuidesTests(unittest.TestCase):
+    def test_quickstart_hermes_version(self):
+        self.assertNotIn('(v0.14.0 or later)', QUICKSTART)
+        self.assertIn('tested with v1.0.0', QUICKSTART)
+
+    def test_icarus_readme_hermes_version(self):
+        self.assertNotIn('hermes-agent) v0.6.0+', ICARUS_README)
+        self.assertIn('hermes-agent) (tested with v1.0.0)', ICARUS_README)
+
+    def test_install_guide_conversation_index(self):
+        paragraph = conversation_index_paragraph(INSTALL)
+        self.assertNotIn('once a\nnewer message follows it', paragraph)
+        for phrase in ('a later user message follows a reply in its session',
+                       'SESSION_INDEX_ORPHAN_TTL_SECONDS',
+                       'an edited reply replaces the stale copy',
+                       'leaves the index'):
+            self.assertIn(phrase, paragraph)
+
+    def test_install_guide_does_not_call_the_degradation_silent(self):
+        self.assertNotIn('both degrade silently to', INSTALL)
+        self.assertIn('the hook injects a warning', INSTALL)
+        self.assertIn('hybrid_search_unavailable', INSTALL)
+
+    def test_qdrant_layer(self):
+        self.assertNotIn('$0.025/1M', QDRANT_LAYER)
+        self.assertIn('$0.01/1M', QDRANT_LAYER)
+        self.assertNotIn('if Qdrant offline', QDRANT_LAYER)
+        self.assertIn('if Qdrant or the embedding endpoint is down', QDRANT_LAYER)
+        self.assertNotIn('Embedding dimension mismatch is silent', QDRANT_LAYER)
+        self.assertIn('logs/decay_vault_alerts.json', QDRANT_LAYER)
+
+    def test_architecture_skill(self):
+        self.assertNotIn('32K context', ARCHITECTURE_SKILL)
+        self.assertIn('41K context', ARCHITECTURE_SKILL)
+
+
+class ReleaseSummaryTests(unittest.TestCase):
+    def test_corrections_section_lists_the_stale_statements(self):
+        self.assertIn('## Corrections after the release', V040_SUMMARY)
+        corrections = V040_SUMMARY[V040_SUMMARY.index('## Corrections after the release'):]
+        for phrase in ('indexes each exchange', 'lexical fallback only when Qdrant fails',
+                       'decay_vault_alerts.json', '.icarus-state.json', '0.61'):
+            self.assertIn(phrase, corrections)
 
 
 if __name__ == '__main__':

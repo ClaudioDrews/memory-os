@@ -34,7 +34,7 @@ OpenAI-compatible chat endpoint — without one, capture records the turn as
 
 - **Docker** (Docker Compose v2)
 - **Python 3.11+**
-- **Hermes Agent** (v0.14.0 or later)
+- **Hermes Agent** (tested with v1.0.0; no older version was tested for this release)
 - **OpenRouter API key** (or local Ollama for embeddings)
 
 ## 1. Clone

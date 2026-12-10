@@ -347,7 +347,7 @@ bash scripts/test-plugin.sh
 
 ## Requirements
 
-- [Hermes](https://github.com/NousResearch/hermes-agent) v0.6.0+
+- [Hermes](https://github.com/NousResearch/hermes-agent) (tested with v1.0.0)
 - Python 3.10+
 - `TOGETHER_API_KEY` in `.env` (for training/eval tools)
 - `FABRIC_DIR` set in `.env` (defaults to `~/fabric/`)
