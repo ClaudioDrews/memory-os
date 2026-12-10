@@ -880,15 +880,18 @@ def search_with_fallback(
         data = resp.json()
         # Hybrid ranks by RRF, whose scores say nothing about relevance; the
         # dense cosine gates hybrid results below, as it gates dense-only ones.
+        # All the candidates the hybrid query returned (limit: top_k * 2) pass
+        # the gate before the cut to top_k: truncating first drops a relevant
+        # hit whose RRF rank sits behind an irrelevant one.
         results = _points_to_results(
             data,
             score_threshold=score_threshold,
             apply_threshold=(sparse_vector is None),
-            top_k=top_k,
+            top_k=top_k * 2 if sparse_vector is not None else top_k,
             fallback_level=fallback_level,
         )
         if sparse_vector is not None and results:
-            results = _dense_gate(results, dense_vector, score_threshold)
+            results = _dense_gate(results, dense_vector, score_threshold)[:top_k]
 
         if not results and sparse_vector is not None and dense_vector is not None:
             t_q2 = time.perf_counter()
