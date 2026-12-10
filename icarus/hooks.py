@@ -1032,7 +1032,13 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
 
     tokens = _tokenize(user_message)
     if not tokens:
-        return None
+        # No content word to search with ("please help me", "👍"). The creative
+        # block still belongs on the first turn, and no source can answer such
+        # a message, so none of them is searched.
+        if not is_first_turn:
+            return None
+        creative_block = _creative_context()
+        return {"context": creative_block} if creative_block else None
 
     # Overlap gate: only suppress on NEAR-LITERAL repetition of the previous
     # turn (>0.85). The old 0.6 gate killed all injection in long single-topic
