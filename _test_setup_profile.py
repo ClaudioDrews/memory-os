@@ -32,12 +32,12 @@ with open(SETUP_SH) as f:
     SCRIPT = f.read()
 
 PROFILE_BLOCK = extract(SCRIPT, 'PROFILE_NAME=""', 'VAULT_PATH="${VAULT_PATH:-${HERMES_HOME}/vault}"')
-CRON_MARKER_BLOCK = extract(SCRIPT, "CRON_ENTRY=", '\n\nif crontab -l')
+CRON_MARKER_BLOCK = extract(SCRIPT, "install_cron() {", 'mkdir -p "${HERMES_HOME}/logs"')
 
 check("extracted profile block looks right",
       "export HERMES_HOME" in PROFILE_BLOCK and "PROFILE_NAME" in PROFILE_BLOCK)
 check("extracted cron marker block looks right",
-      "CRON_MARKER=" in CRON_MARKER_BLOCK)
+      'local marker="# memory-os $1"' in CRON_MARKER_BLOCK)
 
 
 def run_profile_block(args, extra_prelude=""):
@@ -107,31 +107,45 @@ check("valid profile name with _ and - accepted", rc == 0 and "PROFILE_NAME=my-a
 # ── Cron marker is per-profile (regression: second profile install being
 #    silently skipped because it matched the first profile's marker) ──────
 
-def run_cron_marker(profile_name):
+def run_crons(profile_name, runs=1):
+    """Run install_cron for the three jobs against a fake crontab; return its lines."""
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
+TAB=$(mktemp)
+crontab() {{ if [ "$1" = "-l" ]; then cat "$TAB"; else cat > "$TAB.new"; mv "$TAB.new" "$TAB"; fi; }}  # buffers like the real one
+ok() {{ :; }}
 PROFILE_NAME="{profile_name}"
 REPO_DIR="/tmp/repo"
 HERMES_HOME="/tmp/hh"
 {CRON_MARKER_BLOCK}
-echo "CRON_MARKER=${{CRON_MARKER}}"
+for _ in $(seq {runs}); do
+  install_cron "wiki watcher" "0 * * * *" "wiki_continuous_ingest.py" "wiki-ingest.log" "w"
+  install_cron "decay scanner" "0 3 * * 0" "decay_scanner.py" "decay.log" "d"
+  install_cron "semantic dedup" "0 4 1 * *" "semantic_dedup.py" "dedup.log" "s"
+done
+cat "$TAB"
 """
     proc = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
-    check(f"cron marker block runs cleanly for profile={profile_name!r}", proc.returncode == 0)
-    m = re.search(r"^CRON_MARKER=(.*)$", proc.stdout, re.M)
-    return m.group(1) if m else None
+    check(f"cron block runs cleanly for profile={profile_name!r}", proc.returncode == 0)
+    return proc.stdout.splitlines()
 
 
-default_marker = run_cron_marker("")
-coder_marker = run_cron_marker("coder")
-reviewer_marker = run_cron_marker("reviewer")
+default_tab = run_crons("")
+coder_tab = run_crons("coder")
+reviewer_tab = run_crons("reviewer")
 
 check("default install marker unchanged (upgrade compat)",
-      default_marker == "# memory-os wiki watcher")
+      "# memory-os wiki watcher" in default_tab)
+check("decay scanner and dedup report are scheduled",
+      any(l.startswith("0 3 * * 0 ") and "decay_scanner.py" in l for l in default_tab)
+      and any(l.startswith("0 4 1 * * ") and "semantic_dedup.py" in l for l in default_tab))
+check("each job line sets HERMES_HOME for the script",
+      all('HERMES_HOME="/tmp/hh"' in l for l in default_tab if not l.startswith("#")))
 check("profile markers differ from the default marker",
-      coder_marker not in (None, default_marker) and reviewer_marker not in (None, default_marker))
+      "# memory-os wiki watcher (coder)" in coder_tab and "# memory-os wiki watcher" not in coder_tab)
 check("two different profiles get two different markers",
-      coder_marker != reviewer_marker)
+      set(coder_tab) != set(reviewer_tab))
+check("re-running setup does not duplicate jobs", len(run_crons("", runs=2)) == 6)
 
 # ── Phase 1 bootstrap: a copied tree (no .git) must install ─────────────────
 # Regression: the bootstrap used to key only on `.git`, so a tree extracted from

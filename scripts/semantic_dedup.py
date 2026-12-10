@@ -32,7 +32,9 @@ except ImportError:
     _has_qdrant_client = False
 
 # ─── Config (profile-aware) ────────────────────────────────────────────────
-from hermes_env import hermes_home, logs_dir
+from hermes_env import hermes_home, logs_dir, load_profile_env
+
+load_profile_env()  # cron runs without the profile environment
 
 QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 COLLECTION = os.environ.get("QDRANT_COLLECTION", os.environ.get("COLLECTION_NAME", "knowledge_base"))

@@ -110,3 +110,28 @@ def query_telemetry_log() -> Path:
 def reflection_log() -> Path:
     """Return the profile's reflection trigger log."""
     return logs_dir() / "reflection_trigger.log"
+
+
+def load_profile_env() -> None:
+    """Read KEY=VALUE lines from the profile's .env into os.environ.
+
+    Scheduled scripts run from the system crontab, which does not load the
+    Hermes profile environment. Values already in the environment win.
+    """
+    path = hermes_home() / ".env"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):]
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value

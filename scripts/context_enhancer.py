@@ -324,6 +324,11 @@ print(json.dumps({"indices": sparse.indices.tolist(), "values": sparse.values.to
         return None
 
 
+# The decay scanner marks stale AI-generated points archived=true; recall
+# must not return them, or archiving would change nothing.
+NOT_ARCHIVED = {"must_not": [{"key": "archived", "match": {"value": True}}]}
+
+
 def search_knowledge_base(
     dense_vector: List[float],
     sparse_vector: Optional[Tuple[List[int], List[float]]] = None,
@@ -342,13 +347,14 @@ def search_knowledge_base(
                 headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                 json={
                     "prefetch": [
-                        {"query": dense_vector, "using": "dense", "limit": top_k * 3},
+                        {"query": dense_vector, "using": "dense", "limit": top_k * 3, "filter": NOT_ARCHIVED},
                         {"query": {"indices": sparse_vector[0], "values": sparse_vector[1]},
-                         "using": "sparse", "limit": top_k * 3},
+                         "using": "sparse", "limit": top_k * 3, "filter": NOT_ARCHIVED},
                     ],
                     "query": {"fusion": "rrf"},
                     "limit": top_k * 2,
                     "with_payload": True,
+                    "filter": NOT_ARCHIVED,
                 },
                 timeout=REQUEST_TIMEOUT + 5,
             )
@@ -362,6 +368,7 @@ def search_knowledge_base(
                     "using": "dense",
                     "limit": top_k,
                     "with_payload": True,
+                    "filter": NOT_ARCHIVED,
                 },
                 timeout=REQUEST_TIMEOUT,
             )
@@ -637,13 +644,14 @@ def search_with_fallback(
                 headers={"Content-Type": "application/json", **({"api-key": os.environ["QDRANT_API_KEY"]} if os.environ.get("QDRANT_API_KEY") else {})},
                 json={
                     "prefetch": [
-                        {"query": dense_vector, "using": "dense", "limit": top_k * 3},
+                        {"query": dense_vector, "using": "dense", "limit": top_k * 3, "filter": NOT_ARCHIVED},
                         {"query": {"indices": sparse_vector[0], "values": sparse_vector[1]},
-                         "using": "sparse", "limit": top_k * 3},
+                         "using": "sparse", "limit": top_k * 3, "filter": NOT_ARCHIVED},
                     ],
                     "query": {"fusion": "rrf"},
                     "limit": top_k * 2,
                     "with_payload": True,
+                    "filter": NOT_ARCHIVED,
                 },
                 timeout=REQUEST_TIMEOUT + 5,
             )
@@ -657,6 +665,7 @@ def search_with_fallback(
                     "using": "dense",
                     "limit": top_k,
                     "with_payload": True,
+                    "filter": NOT_ARCHIVED,
                 },
                 timeout=REQUEST_TIMEOUT,
             )
@@ -684,6 +693,7 @@ def search_with_fallback(
                     "using": "dense",
                     "limit": top_k,
                     "with_payload": True,
+                    "filter": NOT_ARCHIVED,
                 },
                 timeout=REQUEST_TIMEOUT,
             )
@@ -720,6 +730,7 @@ def search_with_fallback(
                         "using": "dense",
                         "limit": top_k,
                         "with_payload": True,
+                    "filter": NOT_ARCHIVED,
                     },
                     timeout=REQUEST_TIMEOUT,
                 )

@@ -414,6 +414,12 @@ def _semantic_recall(query, top_k=2, threshold=0.72, session_id=None, session_to
         error = embedding.error
         if error is None and level in ("lexical", "sqlite"):
             error = "qdrant_semantic_search_unavailable"
+        if level in ("hybrid", "dense-only"):
+            # Recall is use: reset the decay clock of the chunks returned, as
+            # the CLI path (enhance_prompt) always did.
+            ids = [r["id"] for r in results if r.get("id") not in (None, "unknown")]
+            if ids:
+                context_enhancer.update_last_accessed_at(ids)
         if session_id is not None and embedding.vector:
             try:
                 session_hits = context_enhancer.search_sessions_semantic(

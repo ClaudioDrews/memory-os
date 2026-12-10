@@ -527,27 +527,34 @@ fi
 cd "${REPO_DIR}"
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Phase 7b: Wiki Watcher Cron
+# Phase 7b: Scheduled jobs (wiki watcher, decay, dedup report)
 # ──────────────────────────────────────────────────────────────────────────────
-banner "Phase 7b: Wiki Watcher"
+banner "Phase 7b: Scheduled jobs"
 
-CRON_ENTRY="0 * * * * cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" python3 scripts/wiki_continuous_ingest.py >> \"${HERMES_HOME}/logs/wiki-ingest.log\" 2>&1"
 # System crontab doesn't propagate Hermes's profile env the way Hermes cron
-# does, so HERMES_HOME is set inline above. The marker is per-profile too —
-# otherwise a second `setup.sh --profile X` run would see the first
-# profile's marker and skip installing its own cron entry.
-if [ -n "${PROFILE_NAME}" ]; then
-    CRON_MARKER="# memory-os wiki watcher (${PROFILE_NAME})"
-else
-    CRON_MARKER="# memory-os wiki watcher"
-fi
+# does, so HERMES_HOME is set inline on each line. The markers are per-profile
+# too — otherwise a second `setup.sh --profile X` run would see the first
+# profile's marker and skip installing its own entries.
+install_cron() {  # <marker name> <schedule> <script and args> <log name> <label>
+    local marker="# memory-os $1"
+    [ -n "${PROFILE_NAME}" ] && marker="${marker} (${PROFILE_NAME})"
+    local entry="$2 cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" python3 scripts/$3 >> \"${HERMES_HOME}/logs/$4\" 2>&1"
+    if crontab -l 2>/dev/null | grep -qxF "${marker}"; then
+        ok "$5 cron already installed"
+    else
+        (crontab -l 2>/dev/null || true; echo "${marker}"; echo "${entry}") | crontab -
+        ok "$5 cron installed"
+    fi
+}
 
-if crontab -l 2>/dev/null | grep -qxF "${CRON_MARKER}"; then
-    ok "Wiki watcher cron already installed"
-else
-    (crontab -l 2>/dev/null || true; echo "${CRON_MARKER}"; echo "${CRON_ENTRY}") | crontab -
-    ok "Wiki watcher cron installed (hourly ingestion)"
-fi
+mkdir -p "${HERMES_HOME}/logs"
+install_cron "wiki watcher" "0 * * * *" "wiki_continuous_ingest.py" "wiki-ingest.log" "Wiki watcher (hourly ingestion)"
+# Decay archives stale AI-generated points (reflections); vault files are
+# human-written and exempt. Recall skips archived points.
+install_cron "decay scanner" "0 3 * * 0" "decay_scanner.py" "decay-scanner-cron.log" "Decay scanner (weekly, Sunday 03:00)"
+# Near-duplicates are merged at write time (cosine > 0.92); this monthly scan
+# reports pairs that slipped through, without deleting anything.
+install_cron "semantic dedup" "0 4 1 * *" "semantic_dedup.py" "semantic-dedup-cron.log" "Semantic dedup report (monthly, day 1 04:00)"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Phase 8: Environment Variables
