@@ -639,6 +639,33 @@ add_env() {
     echo "${key}=${value}" >> "${ENV_FILE}"
 }
 
+# Same, but an existing line is replaced in place. add_env never overwrites,
+# so a value that was measured again (the relevance thresholds below) could
+# never reach an installation that already ran the installer. Every other key
+# keeps add_env's append-if-missing behaviour.
+set_env() {
+    local key="$1"
+    local value="$2"
+    local line out="" found=0
+    if ! grep -q "^${key}=" "${ENV_FILE}" 2>/dev/null; then
+        echo "${key}=${value}" >> "${ENV_FILE}"
+        return 0
+    fi
+    while IFS= read -r line || [ -n "${line}" ]; do
+        case "${line}" in
+            "${key}="*)
+                if [ "${found}" -eq 0 ]; then
+                    out+="${key}=${value}"$'\n'
+                    found=1
+                fi
+                continue ;;
+        esac
+        out+="${line}"$'\n'
+    done < "${ENV_FILE}"
+    printf '%s' "${out}" > "${ENV_FILE}"
+    return 0
+}
+
 if [ -z "${PROFILE_NAME}" ]; then
     add_env "FABRIC_DIR" "${VAULT_PATH}/fabric"
 else
@@ -668,11 +695,22 @@ add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
 # lets everything through, or nothing, for another. Measured on Portuguese
 # and English probes in the v0.4.0 tests (docs/validation/v0.4.0.summary.md);
 # the 8b value is the one used since v0.2 and was not re-measured.
-# The model name is matched in lower case: Ollama tags and OpenRouter ids
-# differ in case, and QWEN3-EMBEDDING:0.6B used to fall into the default
-# branch and get the 0.55 gate of a model nothing was measured for.
+#   qwen3-embedding:0.6b (1024 dims): the probes give related 0.415-0.597,
+#     unrelated 0.032-0.300 and near-miss 0.401-0.495, and the wiki
+#     document's related pairs are 0.510 and 0.592. Live sessions (real
+#     exchanges up to 4000 characters, unlike the 2-3 sentence probes)
+#     returned unrelated conversations at 0.41, 0.43, 0.53, 0.59 and 0.60
+#     and related ones at 0.62, 0.68, 0.79 and 0.84, and the wiki gate at
+#     0.35 let an unrelated runbook through at 0.37 and 0.43. So the session
+#     gate is 0.61 - above every unrelated hit observed and below every
+#     related one, a thin margin - and the wiki gate 0.45, which keeps the
+#     wiki document's related pairs and drops those two false positives.
+# bge-m3 and nomic-embed-text keep the values measured earlier. The model
+# name is matched in lower case: Ollama tags and OpenRouter ids differ in
+# case, and QWEN3-EMBEDDING:0.6B used to fall into the default branch and
+# get the 0.55 gate of a model nothing was measured for.
 case "${EMBEDDING_MODEL,,}" in
-    *qwen3-embedding*0.6b*) WIKI_THRESHOLD=0.35; SESSION_THRESHOLD=0.35 ;;
+    *qwen3-embedding*0.6b*) WIKI_THRESHOLD=0.45; SESSION_THRESHOLD=0.61 ;;
     *bge-m3*)               WIKI_THRESHOLD=0.42; SESSION_THRESHOLD=0.42 ;;
     *nomic-embed-text*)
         WIKI_THRESHOLD=0.62; SESSION_THRESHOLD=0.62
@@ -685,8 +723,8 @@ case "${EMBEDDING_MODEL,,}" in
         info "No measured relevance thresholds for ${EMBEDDING_MODEL}; using 0.55 (ICARUS_WIKI_SCORE_THRESHOLD, SESSION_SCORE_THRESHOLD in ${ENV_FILE})"
         ;;
 esac
-add_env "ICARUS_WIKI_SCORE_THRESHOLD" "${WIKI_THRESHOLD}"
-add_env "SESSION_SCORE_THRESHOLD" "${SESSION_THRESHOLD}"
+set_env "ICARUS_WIKI_SCORE_THRESHOLD" "${WIKI_THRESHOLD}"
+set_env "SESSION_SCORE_THRESHOLD" "${SESSION_THRESHOLD}"
 add_env "COLLECTION_NAME" "${COLLECTION_NAME}"
 add_env "LLM_BACKEND" "${LLM_BACKEND}"
 add_env "OLLAMA_BASE_URL" "$(host_reachable "${OLLAMA_BASE_URL}")"
