@@ -544,11 +544,10 @@ chunk ...`). If answers keep showing the previous revision, confirm the worker
 was rebuilt after upgrading (`docker compose ... build worker`) and that the
 file's hash really changed in `~/.hermes/wiki_ingest_state.json`.
 
-Note: two *different* files whose content is similar above the dedup threshold
-(0.92 by default) are still merged into one point and the second file's text is
-not stored. Lower the load of near-duplicate documents, or raise
-`dedup_threshold` in `docker/worker/tasks/file_ingestion.py`, if documents that
-differ in a single fact must both remain retrievable.
+Note: two *different* files are merged into one point only when their
+normalized text is identical. Vector similarity above the dedup threshold
+(0.92 by default) is not enough on its own, so documents that differ in a
+single fact both remain retrievable.
 
 ### Decay scanner produces "0 archived" every week
 Most likely: point payloads missing `last_accessed_at` or `importance_score` metadata. Run backfill before enabling decay.

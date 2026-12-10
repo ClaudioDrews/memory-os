@@ -1,7 +1,5 @@
 # Memory OS — Hermes Agent Memory Operating System
 
-> Local consolidation candidate: [review status](docs/CONSOLIDATION.md), [migration notes](docs/MIGRATION.md). Run `python scripts/test_offline.py` before deployment.
-
 ![Memory OS Banner](assets/banner.jpg)
 
 > **Your agent finally stops forgetting.**  \
@@ -15,6 +13,28 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 
 ---
 
+## What's New in v0.3.0
+
+**Fixes from a full acceptance review: 56 commits since v0.2.0.** Every defect below was reproduced first, then fixed and re-tested, most of them on a clean disposable VM through the documented install path. The full record is in [docs/CONSOLIDATION.md](docs/CONSOLIDATION.md) and [docs/validation/](docs/validation/).
+
+- **Security.** The wiki path guard uses `Path.is_relative_to`, so a sibling path such as `/wiki-shared` no longer passes it (#26). The Redis password no longer shows in `docker inspect`. Every direct Qdrant call now sends the API key. An empty Qdrant or Redis secret no longer switches authentication on by accident.
+- **Installation.** `setup.sh` works on a clean Ubuntu 24.04 without pip or sudo, and a local provider needs no API key. Icarus is enabled on Hermes 0.21, where user plugins are opt-in. The installer no longer hangs on `hermes gateway restart`, and it accepts a ZIP or tarball checkout. Embedding settings now reach the worker (#29), and the worker runs with the host user's UID so it can read the wiki.
+- **Retrieval.** Agent queries reach hybrid search again. Before, the profile got a container-only embedding address, and BM25 query embedding failed on every documented install, so every query fell back to lexical search. Also new: local query embeddings (PR #35) and profile-aware paths (PR #37).
+- **Ingestion.** An edited wiki file replaces its old content instead of being reported as a duplicate and kept stale. Two different documents are merged only when their text is identical, so a document that differs by a single fact stays retrievable. The duplicate check authenticates, and it fails loudly on 401/403 instead of inserting a duplicate. Checkpoints advance only after the worker confirms the job.
+- **Reflection.** Verdicts are validated before use. A contradiction stays flagged until `scripts/resolve_contradiction.py` resolves it, and that command keeps an audit record. Ollama `thinking` replies and fenced JSON are handled (#38).
+- **Icarus and Fabric.** Injected Fabric memories carry the relevant sentence from the body, not only the 80-character summary, and Fabric recall no longer degrades silently to recent entries. The extraction budget defaults to 4096 tokens, so reasoning models stop cutting their JSON short. Reaching the daily capture cap is logged as `budget_reached`, not as a failure. Other fixes: quoted IDs in `fabric curate` (#20), and collapse v2, which ranks query-relevant facts above globally important ones (#23).
+- **Rulebook.** The installed Pre-Action Protocol no longer makes the agent present a plan and wait for approval before every multi-step answer. `scripts/verify_soul_config.py` checks that SOUL.md has the Memory OS sections (#19).
+- **Verification tools.** `setup/smoke_test.sh` and `scripts/test_ingestion.py` now pass on a correct clean install. Before, they failed on arq 0.28, on a pipefail race, on an empty new collection, and on credentials that only the installer's files held.
+
+**How it was tested.** The offline suites, plus a real Redis/Qdrant/worker stack behind a local fake provider ([docs/ACCEPTANCE.md](docs/ACCEPTANCE.md)). Then, on a clean disposable VM: four clean installs, an idempotent second run, a reboot with data persisting, and a live Hermes session with Icarus against a real provider ([phase 6 record](docs/validation/phase6-closure.summary.md)).
+
+**Known limits.**
+- The VM rounds tested revision `74b9cc8`. The last fix, which covers the Fabric body excerpt and identical-text-only merging, came after that round and is covered by the offline suites only.
+- The remote one-command form (`curl … | bash`) had never been run, because it fetches `setup.sh` from `main`. It can be tested now that this release is on `main`.
+- In the acceptance run, memory-dependent recall stayed below the declared threshold, because Fabric injected only summaries. v0.3.0 changes that, but the comparison has not been run again yet.
+
+---
+
 ## What's New in v0.2.0
 
 **One-command install.** `curl -sSL https://raw.githubusercontent.com/ClaudioDrews/memory-os/main/setup.sh | bash` sets up the entire stack — Docker services, SQLite databases, Icarus plugin, environment — in one shot. The 10-step manual guide is now a fallback for troubleshooting.
@@ -23,7 +43,7 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 
 **20+ fixes from systematic audit.** Community-driven review across setup, configuration, performance, and resilience. Highlights: provider-agnostic LLM extraction, O(1) path lookups, FTS5-powered session search, semantic dedup at scale, and idempotent database initialization.
 
-**Installation verified on real hardware.** Smoke tests (`setup/smoke_test.sh`) and an end-to-end ingestion test (`scripts/test_ingestion.py`) ship with the repo and are meant to be run against your own stack. This consolidation additionally ships a deterministic acceptance harness — the offline suites plus a real Redis/Qdrant/worker stack exercised behind a local fake provider — recorded in [docs/ACCEPTANCE.md](docs/ACCEPTANCE.md). The installer was then exercised end-to-end on a clean disposable VM at the frozen revision: four clean installs, an idempotent second run, a reboot with data persisting and a memory operation after it, plus a live Hermes session with Icarus against a real provider — all recorded in [docs/validation/phase6-closure.summary.md](docs/validation/phase6-closure.summary.md). The **remote one-command form** above (`curl … | bash`) has still never been run, because it fetches `setup.sh` from the published `main` branch and cannot test a candidate before it is published; run `bash setup.sh` from the checkout instead.
+**Installation verified on real hardware.** Smoke tests (`setup/smoke_test.sh`) and an end-to-end ingestion test (`scripts/test_ingestion.py`) ship with the repo and are meant to be run against your own stack.
 
 ---
 
