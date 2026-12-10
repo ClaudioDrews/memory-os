@@ -199,6 +199,44 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         third = await si.index_sessions(self.qdrant, now=NOW + 2000)
         self.assertEqual(third["status"], "idle")
 
+    async def test_settled_exchange_without_reply_waits_for_a_late_answer(self):
+        make_state_db(self.db, [("s1", "user", "pergunta sem resposta", NOW - 3000)])
+        first = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(first["indexed"], 0)
+        self.assertEqual(first["checkpoint"], 0)  # held below the question
+        add_rows(self.db, [("s1", "assistant", "resposta tardia", NOW + 10)])
+        second = await si.index_sessions(self.qdrant, now=NOW + 1000)
+        self.assertEqual(second["indexed"], 1)
+        text = self.upserted()[0].payload["text"]
+        self.assertIn("pergunta sem resposta", text)
+        self.assertIn("resposta tardia", text)
+
+    async def test_two_questions_before_the_answer_form_one_exchange(self):
+        make_state_db(self.db, [
+            ("s1", "user", "primeira pergunta", NOW - 3000),
+            ("s1", "user", "segunda pergunta", NOW - 2990),
+        ])
+        first = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(first["indexed"], 0)
+        self.assertEqual(first["checkpoint"], 0)
+        add_rows(self.db, [("s1", "assistant", "resposta", NOW + 10)])
+        second = await si.index_sessions(self.qdrant, now=NOW + 1000)
+        self.assertEqual(second["indexed"], 1)
+        point = self.upserted()[0]
+        self.assertEqual(point.payload["user_message_id"], 1)
+        self.assertIn("primeira pergunta", point.payload["text"])
+        self.assertIn("segunda pergunta", point.payload["text"])
+        self.assertIn("resposta", point.payload["text"])
+
+    async def test_unanswered_exchange_is_given_up_after_the_ttl(self):
+        make_state_db(self.db, [("s1", "user", "pergunta abandonada", NOW - 3000)])
+        with patch.object(si, "ORPHAN_TTL_SECONDS", 1000):
+            result = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(result["indexed"], 0)
+        self.assertEqual(result["checkpoint"], 1)
+        self.assertEqual((await si.index_sessions(self.qdrant, now=NOW))["status"], "idle")
+        self.qdrant.upsert.assert_not_called()
+
     async def test_inactive_rows_are_skipped(self):
         make_state_db(self.db, [
             ("s1", "user", "kept question", NOW - 3000, 1),

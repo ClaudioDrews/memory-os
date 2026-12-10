@@ -11,8 +11,13 @@ searches that collection at recall time.
 
 - Point ids are derived from (session id, user message id), so re-indexing an
   exchange replaces it instead of duplicating it.
-- An exchange is indexed once it is closed: a later user message exists in its
-  session, or its last message is older than SESSION_INDEX_SETTLE_SECONDS.
+- An exchange is indexed once it is closed: a later user message follows a
+  reply in its session, or its last message is older than
+  SESSION_INDEX_SETTLE_SECONDS. Questions sent before any reply share one
+  exchange.
+- A closed exchange with no reply yet holds the checkpoint until the reply
+  arrives or SESSION_INDEX_ORPHAN_TTL_SECONDS passes, so a late answer is
+  indexed with its question instead of being dropped.
 - Progress lives in a small JSON state file next to state.db: the id below
   which every exchange is indexed, plus the content hash of each exchange
   indexed above it, so an unchanged exchange is never embedded twice.
@@ -49,6 +54,10 @@ SESSION_INDEX_STATE = os.environ.get(
 SESSION_INDEX_ENABLED = os.environ.get("SESSION_INDEX_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 SETTLE_SECONDS = int(os.environ.get("SESSION_INDEX_SETTLE_SECONDS", "600"))
 MAX_EXCHANGES_PER_RUN = int(os.environ.get("SESSION_INDEX_MAX_PER_RUN", "200"))
+# An exchange that settles without a reply is not indexed, but the reply may
+# still arrive (a turn that outlasts the settle window). The checkpoint waits
+# this long for it before giving the exchange up.
+ORPHAN_TTL_SECONDS = int(os.environ.get("SESSION_INDEX_ORPHAN_TTL_SECONDS", "604800"))
 READ_BATCH = 2000
 USER_CHARS = 1500
 ASSISTANT_CHARS = 2500
@@ -176,6 +185,14 @@ def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_S
         for row in items:
             content = (row.get("content") or "").strip()
             if row["role"] == "user":
+                if current is not None and not current["assistant"]:
+                    # A second question before any reply belongs to the same
+                    # exchange: the answer that follows then covers both, and
+                    # the first question is not lost when the exchange settles.
+                    current["user"] = "\n".join(p for p in (current["user"], content) if p)
+                    current["last_id"] = row["id"]
+                    current["last_ts"] = float(row["timestamp"] or 0)
+                    continue
                 if current is not None:
                     current["closed"] = True
                     exchanges.append(current)
@@ -237,7 +254,12 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
             waiting.append(ex["user_id"])
             continue
         if not ex["assistant"]:
-            continue  # settled without a reply (interrupted turn): nothing to index
+            # Settled without a reply: nothing to index yet, but the answer may
+            # still arrive. Holding the checkpoint below the question lets the
+            # next run attach it; past the TTL the exchange is given up.
+            if now - ex["last_ts"] < ORPHAN_TTL_SECONDS:
+                waiting.append(ex["user_id"])
+            continue
         text = exchange_text(ex)
         digest = hashlib.sha256(text.encode()).hexdigest()[:16]
         if open_hashes.get(key) == digest:
