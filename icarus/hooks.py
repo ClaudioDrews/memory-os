@@ -225,6 +225,19 @@ def _tokenize(text):
                     "this", "that", "what", "how", "please", "help", "me", "my"}
 
 
+def _ordered_tokens(text):
+    """The content tokens of ``text`` in order of first appearance, each once.
+
+    ``_tokenize`` returns a set, and the order in which a process iterates a
+    set of strings depends on its hash seed. The FTS searches keep only the
+    first eight tokens, so the same question built a different query in every
+    process and could miss the session that held the answer. First appearance
+    in the text is the same everywhere.
+    """
+    content = _tokenize(text)
+    return [w for w in dict.fromkeys(re.findall(r"[a-z0-9]+", text.lower())) if w in content]
+
+
 def _extract_theme(text):
     words = re.findall(r"\b[a-z]{4,}\b", text.lower())
     filtered = [w for w in words[:30] if w not in _STOPWORDS][:3]
@@ -607,10 +620,10 @@ def _search_sessions(query, current_session_id="", top_k=2):
         return []
 
     # Build an FTS5 OR-query from meaningful tokens (avoids AND over-filtering)
-    toks = [t for t in _tokenize(query) if len(t) >= 4]
+    toks = [t for t in _ordered_tokens(query) if len(t) >= 4][:8]
     if not toks:
         return []
-    fts_query = " OR ".join(toks[:8])
+    fts_query = " OR ".join(toks)
 
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -689,10 +702,10 @@ def _search_facts(query, top_k=3):
     if not db.exists():
         return []
 
-    toks = [t for t in _tokenize(query) if len(t) >= 4]
+    toks = [t for t in _ordered_tokens(query) if len(t) >= 4][:8]
     if not toks:
         return []
-    fts_query = " OR ".join(toks[:8])
+    fts_query = " OR ".join(toks)
 
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
