@@ -13,6 +13,15 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 
 ---
 
+## What's New in v0.3.1
+
+Two contributed fixes, with tests:
+
+- **The worker no longer crash-loops when the collection name is a Qdrant alias.** It checked the name against the list of real collections, which never includes aliases, and then tried to create a collection that already existed. It now asks Qdrant whether the name exists. Thanks to @mkadrlik (PR #40).
+- **`scripts/bulk_wiki_ingest.py` uses the configured embedding backend.** It read `EMBEDDING_API_BASE`, `EMBEDDING_API_KEY` and `EMBEDDING_DIMS` nowhere, so bulk ingestion always called OpenRouter with 4096 dimensions, even when the worker used a local model. It now follows the worker's settings, and a local endpoint needs no key. Thanks to @johnkattenhorn (PR #43).
+
+---
+
 ## What's New in v0.3.0
 
 **Fixes from a full acceptance review: 60 commits since v0.2.0.** Every defect below was reproduced first, then fixed and re-tested, most of them on clean disposable machines through the documented install path. The full record is in [docs/CONSOLIDATION.md](docs/CONSOLIDATION.md) and [docs/validation/](docs/validation/).
