@@ -370,9 +370,11 @@ it with the query's embedding and injects matches as `[sessions]` lines marked
 newer message follows it or 10 minutes after its last reply. Settings, in the
 Compose env: `SESSION_INDEX_ENABLED` (1; 0 turns it off),
 `SESSION_INDEX_SETTLE_SECONDS` (600), `SESSION_INDEX_MAX_PER_RUN` (200). In
-the profile `.env`: `SESSION_SCORE_THRESHOLD` (0.6, the cosine an exchange
-needs to be injected). Each exchange costs one embedding call on the configured
-endpoint: free with a local endpoint, billed with OpenRouter.
+the profile `.env`: `SESSION_SCORE_THRESHOLD` (the cosine an exchange needs
+to be injected; `setup.sh` writes the value measured for the embedding model,
+and the enhancer falls back to 0.40 when it is not set). Each exchange costs
+one embedding call on the configured endpoint: free with a local endpoint,
+billed with OpenRouter.
 
 **Scheduling the optional scripts with Hermes cron:**
 
