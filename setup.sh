@@ -692,9 +692,13 @@ add_env "EMBEDDING_REQUEST_RETRIES" "1"
 add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
 # Relevance thresholds are cosines, and each embedding model has its own
 # scale: a gate that separates related from unrelated text for one model
-# lets everything through, or nothing, for another. Measured on Portuguese
-# and English probes in the v0.4.0 tests (docs/validation/v0.4.0.summary.md);
-# the 8b value is the one used since v0.2 and was not re-measured.
+# lets everything through, or nothing, for another. Measured with the
+# v0.4.0 probe matrix (Portuguese and English, 16 embeddings per model):
+#   qwen/qwen3-embedding-8b (4096 dims): related pairs 0.470-0.591,
+#     unrelated 0.047-0.310. At 0.55 three of the seven related pairs were
+#     dropped (0.531, 0.470, 0.543) with no false positive; 0.40 keeps all
+#     seven and still rejects every unrelated pair - 0.09 above the highest
+#     unrelated score, 0.07 below the lowest related one.
 #   qwen3-embedding:0.6b (1024 dims): the probes give related 0.415-0.597,
 #     unrelated 0.032-0.300 and near-miss 0.401-0.495, and the wiki
 #     document's related pairs are 0.510 and 0.592. Live sessions (real
@@ -717,7 +721,7 @@ case "${EMBEDDING_MODEL,,}" in
         warn "nomic-embed-text cannot tell related from unrelated text outside English; recall will be noisy or empty"
         info "Prefer a multilingual model: ollama pull qwen3-embedding:0.6b (EMBEDDING_DIMS=1024)"
         ;;
-    *qwen3-embedding*8b*)   WIKI_THRESHOLD=0.55; SESSION_THRESHOLD=0.55 ;;
+    *qwen3-embedding*8b*)   WIKI_THRESHOLD=0.40; SESSION_THRESHOLD=0.40 ;;
     *)
         WIKI_THRESHOLD=0.55; SESSION_THRESHOLD=0.55
         info "No measured relevance thresholds for ${EMBEDDING_MODEL}; using 0.55 (ICARUS_WIKI_SCORE_THRESHOLD, SESSION_SCORE_THRESHOLD in ${ENV_FILE})"

@@ -28,7 +28,7 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 **How it was tested.** 109 offline tests, and on a disposable container with Hermes v1.0.0 and local embeddings: a clean install (23 passed, 0 failed), a re-run, conversations imported through Hermes, nine recall questions (six found the right item, three unrelated ones got nothing), archived and decay checks, and the scheduled scripts run exactly as cron runs them.
 
 **Known limits.**
-- Not tested with a live agent answering from the recalled context, nor with the default paid embedding model, whose thresholds (0.55) were not re-measured.
+- Not tested with a live agent answering from the recalled context.
 - Semantic recall also brings near subjects: a firewall question about the file server recalled the backup conversation.
 - A short first message such as a greeting can score just above the threshold and get context injected.
 - Each indexed exchange costs one embedding call: free locally, billed with OpenRouter.

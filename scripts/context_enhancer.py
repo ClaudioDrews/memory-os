@@ -49,7 +49,10 @@ EMBEDDING_API_BASE = os.environ.get(
 ).strip().rstrip("/")
 EMBEDDING_API_KEY = os.environ.get("EMBEDDING_API_KEY", "").strip()
 TOP_K_DEFAULT = 3
-SCORE_THRESHOLD_DEFAULT = 0.55
+# Cosine gate for the default paid model (qwen/qwen3-embedding-8b), measured
+# with the v0.4.0 probe matrix: related pairs 0.470-0.591, unrelated ones
+# 0.047-0.310. setup.sh writes the measured value for the configured model.
+SCORE_THRESHOLD_DEFAULT = 0.40
 # RRF fusion scores are ranks, not cosine similarities. Never apply the cosine
 # threshold to hybrid/RRF hits — that discarded every real result (0.25–0.50)
 # and fell through to lexical search labeled as [qdrant].
@@ -399,7 +402,7 @@ def search_knowledge_base(
 
 
 SESSION_COLLECTION = os.environ.get("SESSION_COLLECTION") or f"{COLLECTION}_sessions"
-SESSION_SCORE_THRESHOLD = float(os.environ.get("SESSION_SCORE_THRESHOLD", "0.55"))
+SESSION_SCORE_THRESHOLD = float(os.environ.get("SESSION_SCORE_THRESHOLD", "0.40"))
 
 
 def search_sessions_semantic(

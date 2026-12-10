@@ -328,8 +328,9 @@ def on_session_start(session_id="", platform="", **kwargs):
 
 
 # Cosine a wiki chunk needs to be injected. The scale depends on the embedding
-# model; setup.sh writes a measured value for the configured model.
-_WIKI_SCORE_THRESHOLD = float(os.environ.get("ICARUS_WIKI_SCORE_THRESHOLD", "0.55"))
+# model; setup.sh writes a measured value for the configured model, and 0.40
+# is the one measured for the default paid model.
+_WIKI_SCORE_THRESHOLD = float(os.environ.get("ICARUS_WIKI_SCORE_THRESHOLD", "0.40"))
 
 
 def _creative_context():

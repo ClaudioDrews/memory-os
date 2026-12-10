@@ -1,10 +1,15 @@
 """setup.sh picks relevance thresholds for the embedding model (v0.4.0)."""
+import os
 from pathlib import Path
 import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SETUP = (ROOT / 'setup.sh').read_text()
+sys.path[:0] = [str(ROOT), str(ROOT / 'scripts')]
+from scripts import context_enhancer as ce  # noqa: E402
+from icarus import hooks  # noqa: E402
 
 
 def thresholds(model):
@@ -26,9 +31,13 @@ class ThresholdTests(unittest.TestCase):
     def test_measured_models(self):
         self.assertEqual(thresholds('qwen3-embedding:0.6b')[0], 'T=0.45 0.61')
         self.assertEqual(thresholds('bge-m3:latest')[0], 'T=0.42 0.42')
-        self.assertEqual(thresholds('qwen/qwen3-embedding-8b')[0], 'T=0.55 0.55')
+        self.assertEqual(thresholds('qwen/qwen3-embedding-8b')[0], 'T=0.40 0.40')
 
     def test_measured_intervals(self):
+        # 8b: unrelated pairs score 0.047-0.310, related ones 0.470-0.591.
+        for value in values('qwen/qwen3-embedding-8b'):
+            self.assertGreater(value, 0.310)
+            self.assertLessEqual(value, 0.470)
         # 0.6b sessions: unrelated conversations reached 0.60 and related
         # ones start at 0.62 - the gate sits between them, a thin margin.
         wiki, session = values('qwen3-embedding:0.6b')
@@ -52,6 +61,18 @@ class ThresholdTests(unittest.TestCase):
         last, out = thresholds('text-embedding-3-small')
         self.assertEqual(last, 'T=0.55 0.55')
         self.assertIn('No measured relevance thresholds', out)
+
+
+class DefaultThresholdTests(unittest.TestCase):
+    def test_defaults_match_the_measured_8b_gate(self):
+        # Without the environment variables the enhancer and the hook fall
+        # back to the gate measured for the default paid model.
+        for name in ('ICARUS_WIKI_SCORE_THRESHOLD', 'SESSION_SCORE_THRESHOLD'):
+            if name in os.environ:
+                self.skipTest(f'{name} is set in this environment')
+        self.assertEqual(ce.SCORE_THRESHOLD_DEFAULT, 0.40)
+        self.assertEqual(ce.SESSION_SCORE_THRESHOLD, 0.40)
+        self.assertEqual(hooks._WIKI_SCORE_THRESHOLD, 0.40)
 
 
 if __name__ == '__main__':
