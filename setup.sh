@@ -668,7 +668,10 @@ add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
 # lets everything through, or nothing, for another. Measured on Portuguese
 # and English probes in the v0.4.0 tests (docs/validation/v0.4.0.summary.md);
 # the 8b value is the one used since v0.2 and was not re-measured.
-case "${EMBEDDING_MODEL}" in
+# The model name is matched in lower case: Ollama tags and OpenRouter ids
+# differ in case, and QWEN3-EMBEDDING:0.6B used to fall into the default
+# branch and get the 0.55 gate of a model nothing was measured for.
+case "${EMBEDDING_MODEL,,}" in
     *qwen3-embedding*0.6b*) WIKI_THRESHOLD=0.35; SESSION_THRESHOLD=0.35 ;;
     *bge-m3*)               WIKI_THRESHOLD=0.42; SESSION_THRESHOLD=0.42 ;;
     *nomic-embed-text*)

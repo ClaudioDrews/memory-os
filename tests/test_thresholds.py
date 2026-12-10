@@ -8,7 +8,7 @@ SETUP = (ROOT / 'setup.sh').read_text()
 
 
 def thresholds(model):
-    start = SETUP.index('case "${EMBEDDING_MODEL}" in')
+    start = SETUP.index('case "${EMBEDDING_MODEL,,}" in')
     end = SETUP.index('add_env "ICARUS_WIKI_SCORE_THRESHOLD"')
     script = ('set -euo pipefail\nwarn(){ echo "WARN: $*"; }\ninfo(){ echo "INFO: $*"; }\nENV_FILE=x\n'
               f'EMBEDDING_MODEL="{model}"\n' + SETUP[start:end] + 'echo "T=$WIKI_THRESHOLD $SESSION_THRESHOLD"\n')
@@ -21,6 +21,11 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual(thresholds('qwen3-embedding:0.6b')[0], 'T=0.35 0.35')
         self.assertEqual(thresholds('bge-m3:latest')[0], 'T=0.42 0.42')
         self.assertEqual(thresholds('qwen/qwen3-embedding-8b')[0], 'T=0.55 0.55')
+
+    def test_model_names_are_case_insensitive(self):
+        self.assertEqual(thresholds('QWEN3-EMBEDDING:0.6B')[0], thresholds('qwen3-embedding:0.6b')[0])
+        self.assertEqual(thresholds('Qwen/Qwen3-Embedding-8B')[0], thresholds('qwen/qwen3-embedding-8b')[0])
+        self.assertEqual(thresholds('BGE-M3:latest')[0], thresholds('bge-m3:latest')[0])
 
     def test_nomic_warns(self):
         last, out = thresholds('nomic-embed-text')
