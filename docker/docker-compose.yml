@@ -57,6 +57,10 @@ services:
     build:
       context: ./worker
       dockerfile: Dockerfile
+    # Run as the user who owns ~/.hermes: state.db (0600, in a 0700 home) and
+    # the Fabric directory are bind-mounted and read and written here. The
+    # image user (UID 1000) only matched hosts whose user is also 1000.
+    user: "${MEMORY_OS_UID:-1000}:${MEMORY_OS_GID:-1000}"
     restart: unless-stopped
     depends_on:
       qdrant:
