@@ -16,7 +16,7 @@ def main():
             if any(word in key for word in ('API_KEY','TOKEN','PASSWORD')) or key.startswith(('ICARUS_','HERMES_','FABRIC_','MEMORY_OS_','EMBEDDING_','QDRANT_','REDIS_')):
                 env.pop(key,None)
         env.update(HERMES_HOME=temp, FABRIC_DIR=str(Path(temp)/'fabric'), OPENROUTER_API_KEY='offline-test', PYTHONDONTWRITEBYTECODE='1')
-        commands=[['-m','unittest','discover','-s','tests','-v'],['_test_collapse.py'],['_test_sanitize.py'],['_test_local_embeddings.py'],['_test_hermes_env.py'],['_test_setup_profile.py'],['docker/worker/tasks/_test_path_containment.py']]
+        commands=[['-m','unittest','discover','-s','tests','-v'],['_test_collapse.py'],['_test_sanitize.py'],['_test_local_embeddings.py'],['_test_hermes_env.py'],['_test_setup_profile.py'],['_test_setup_provider.py'],['docker/worker/tasks/_test_path_containment.py']]
         failed=[]
         for command in commands:
             child=dict(env)

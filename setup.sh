@@ -198,9 +198,14 @@ fi
 # The Hermes install ships uv, which installs into any interpreter without
 # system privileges — the only route that works on a Hermes venv (it has no
 # pip) and on PEP 668 "externally managed" system pythons.
+# Hermes before v1.0 keeps it at ~/.hermes/bin/uv; v1.0 keeps a versioned copy
+# under ~/.hermes/tools/uv-<version>-<platform>/uv.
+newest() { ls -d "$@" 2>/dev/null | sort -V | tail -1; }
 UV_BIN=""
 if [ -x "${HERMES_HOME}/bin/uv" ]; then
     UV_BIN="${HERMES_HOME}/bin/uv"
+elif [ -n "$(newest "${HERMES_HOME}"/tools/uv-*/uv)" ]; then
+    UV_BIN="$(newest "${HERMES_HOME}"/tools/uv-*/uv)"
 elif command -v uv >/dev/null 2>&1; then
     UV_BIN="$(command -v uv)"
 fi
@@ -250,7 +255,12 @@ else
     DEPS_MISSING=1
 fi
 
+# Hermes before v1.0 runs from its own venv; v1.0 runs from a standalone
+# interpreter under ~/.hermes/tools/python-<version>-<platform>/, with no venv.
 HERMES_PY="${HERMES_HOME}/hermes-agent/venv/bin/python"
+if [ ! -x "${HERMES_PY}" ] && [ -n "$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)" ]; then
+    HERMES_PY="$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)"
+fi
 if [ -x "${HERMES_PY}" ]; then
     if install_requirements "${HERMES_PY}" "Hermes runtime (plugin, context enhancer)"; then
         :
@@ -265,7 +275,7 @@ fi
 
 if [ "${DEPS_MISSING}" -eq 1 ]; then
     fail "Python dependencies are incomplete — the plugin or the scheduled scripts will fail to import"
-    info "Install uv (ships with Hermes at ${HERMES_HOME}/bin/uv) or pip (e.g. apt-get install python3-pip), then re-run this script"
+    info "Install uv (ships with Hermes under ${HERMES_HOME}/bin or ${HERMES_HOME}/tools) or pip (e.g. apt-get install python3-pip), then re-run this script"
     exit 1
 fi
 
@@ -370,19 +380,40 @@ fi
 cd "${DOCKER_DIR}"
 
 # ── Embedding / LLM provider ────────────────────────────────────────────────
-# Precedence: environment variable > value already in the profile .env > default.
-# A local or self-hosted OpenAI-compatible endpoint needs no API key at all, so
-# the key is only requested when the endpoint really is OpenRouter.
-env_value() { sed -n "s/^$1=//p" "${ENV_FILE}" 2>/dev/null | tail -1; }
+# Precedence: environment variable > value in the Compose env file a previous
+# run wrote > value in the profile .env > default. A local or self-hosted
+# OpenAI-compatible endpoint needs no API key at all, so the key is only
+# requested when the endpoint really is OpenRouter.
+#
+# The worker reads the Compose env file and runs in a container; the profile
+# .env holds the host-side form of the same endpoints (127.0.0.1, see
+# host_reachable below). Reading the profile .env first made every second run
+# hand the worker 127.0.0.1, which inside the container is the container
+# itself, so ingestion failed while the installer reported success. A value
+# taken from the profile .env is turned back into its container-facing form.
+DOCKER_ENV_FILE="${HERMES_HOME}/memory-os-compose.env"
+env_value() { sed -n "s/^$1=//p" "${ENV_FILE}" 2>/dev/null | tail -1 || true; }
+compose_value() { sed -n "s/^$1=//p" "${DOCKER_ENV_FILE}" 2>/dev/null | tail -1 || true; }
+container_reachable() {
+    local v="$1"
+    v="${v//:\/\/127.0.0.1/://host.docker.internal}"
+    printf '%s' "${v//:\/\/localhost/://host.docker.internal}"
+}
+worker_value() {
+    local v
+    v="$(compose_value "$1")"
+    [ -n "${v}" ] || v="$(env_value "$1")"
+    printf '%s' "${v}"
+}
 
-EMBEDDING_API_BASE="${EMBEDDING_API_BASE:-$(env_value EMBEDDING_API_BASE)}"
-EMBEDDING_MODEL="${EMBEDDING_MODEL:-$(env_value EMBEDDING_MODEL)}"
-EMBEDDING_API_KEY="${EMBEDDING_API_KEY:-$(env_value EMBEDDING_API_KEY)}"
-EMBEDDING_DIMS="${EMBEDDING_DIMS:-$(env_value EMBEDDING_DIMS)}"
-LLM_BACKEND="${LLM_BACKEND:-$(env_value LLM_BACKEND)}"
-OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-$(env_value OLLAMA_BASE_URL)}"
-OLLAMA_MODEL="${OLLAMA_MODEL:-$(env_value OLLAMA_MODEL)}"
-COLLECTION_NAME="${COLLECTION_NAME:-$(env_value COLLECTION_NAME)}"
+EMBEDDING_API_BASE="${EMBEDDING_API_BASE:-$(container_reachable "$(worker_value EMBEDDING_API_BASE)")}"
+EMBEDDING_MODEL="${EMBEDDING_MODEL:-$(worker_value EMBEDDING_MODEL)}"
+EMBEDDING_API_KEY="${EMBEDDING_API_KEY:-$(worker_value EMBEDDING_API_KEY)}"
+EMBEDDING_DIMS="${EMBEDDING_DIMS:-$(worker_value EMBEDDING_DIMS)}"
+LLM_BACKEND="${LLM_BACKEND:-$(worker_value LLM_BACKEND)}"
+OLLAMA_BASE_URL="${OLLAMA_BASE_URL:-$(container_reachable "$(worker_value OLLAMA_BASE_URL)")}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-$(worker_value OLLAMA_MODEL)}"
+COLLECTION_NAME="${COLLECTION_NAME:-$(worker_value COLLECTION_NAME)}"
 EMBEDDING_API_BASE="${EMBEDDING_API_BASE:-https://openrouter.ai/api/v1}"
 EMBEDDING_MODEL="${EMBEDDING_MODEL:-qwen/qwen3-embedding-8b}"
 EMBEDDING_DIMS="${EMBEDDING_DIMS:-4096}"
@@ -410,11 +441,18 @@ elif [ "${EMBEDDING_API_BASE#*openrouter.ai}" != "${EMBEDDING_API_BASE}" ]; then
     if [ -t 0 ]; then
         read -r -p "  Paste your API key (e.g. sk-or-v1-...), or Enter to skip: " OPENROUTER_KEY || OPENROUTER_KEY=""
     else
-        info "Not running interactively — continuing without OpenRouter key"
+        info "Not running interactively — no key can be entered here"
     fi
     echo ""
     if [ -z "${OPENROUTER_KEY}" ]; then
-        warn "No embedding credential: the worker will fail until EMBEDDING_API_BASE points at a local endpoint"
+        # Continuing would start a worker that refuses every job and still
+        # end with "installed successfully"; stop here instead.
+        fail "No embedding provider: OpenRouter is the default embedding endpoint and no key was found"
+        info "Either put OPENROUTER_API_KEY in ${ENV_FILE} (paid embeddings, ${EMBEDDING_MODEL}),"
+        info "or re-run with a local endpoint, for example:"
+        info "  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768 bash setup.sh"
+        info "The steps already done are safe to repeat."
+        exit 1
     fi
 else
     info "Embedding endpoint ${EMBEDDING_API_BASE} — no API key required"
@@ -426,7 +464,6 @@ if [ -z "$REDIS_PW" ] && [ -f "$ENV_FILE" ]; then REDIS_PW=$(sed -n 's/^REDIS_PA
 REDIS_PW="${REDIS_PW:-$(openssl rand -hex 16)}"
 
 # Create Docker Compose .env
-DOCKER_ENV_FILE="${HERMES_HOME}/memory-os-compose.env"
 if [ -n "${PROFILE_NAME}" ]; then STACK_FABRIC="${HERMES_HOME}/fabric"; else STACK_FABRIC="${VAULT_PATH}/fabric"; fi
 umask 077
 cat > "${DOCKER_ENV_FILE}" << DOCKERENV
