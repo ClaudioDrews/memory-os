@@ -175,11 +175,40 @@ else
     exit 1
 fi
 
-# Hermes
-if command -v hermes >/dev/null 2>&1 || [ -f "${HERMES_HOME}/hermes-agent/cli.py" ]; then
-    ok "Hermes Agent detected at ${HERMES_HOME}"
+# Hermes. The CLI is resolved once, here, and its directory put on PATH for
+# the rest of the run: a non-interactive shell (curl|bash, a service, CI)
+# often has no ~/.local/bin on PATH, and every later phase gates a step on
+# `command -v hermes` - the Icarus plugin, the facts provider, the state.db
+# repair and the gateway. All of those warned, the run still ended with
+# "installed successfully", and nothing had been enabled.
+resolve_hermes_cli() {
+    local candidate dir
+    HERMES_BIN=""
+    if command -v hermes >/dev/null 2>&1; then
+        HERMES_BIN="$(command -v hermes)"
+    else
+        for candidate in "${HOME}/.local/bin/hermes" "${HERMES_HOME}/bin/hermes" \
+                         "${HERMES_HOME}/hermes-agent/venv/bin/hermes"; do
+            if [ -x "${candidate}" ]; then
+                HERMES_BIN="${candidate}"
+                break
+            fi
+        done
+    fi
+    [ -n "${HERMES_BIN}" ] || return 1
+    dir="$(dirname "${HERMES_BIN}")"
+    case ":${PATH}:" in
+        *":${dir}:"*) ;;
+        *) PATH="${dir}:${PATH}"; export PATH ;;
+    esac
+    return 0
+}
+
+if resolve_hermes_cli; then
+    ok "Hermes Agent CLI found (${HERMES_BIN})"
 else
-    warn "Hermes Agent CLI not found — some features will be limited"
+    fail "Hermes Agent CLI not found - Icarus, the facts provider, the session repair and the gateway are skipped; fix it and re-run: export PATH=\"\$HOME/.local/bin:\$PATH\""
+    info "Looked for 'hermes' on PATH, in ${HOME}/.local/bin, ${HERMES_HOME}/bin and ${HERMES_HOME}/hermes-agent/venv/bin"
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
