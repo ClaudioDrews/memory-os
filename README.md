@@ -13,6 +13,29 @@ Memory OS turns Hermes Agent into a real long-term collaborator — one that rem
 
 ---
 
+## What's New in v0.4.0
+
+**Memory OS now does what this README says.** A line-by-line review of the README against the code found promises the code did not keep; v0.4.0 keeps them. Full record: [docs/validation/v0.4.0.summary.md](docs/validation/v0.4.0.summary.md).
+
+- **Semantic search across your conversations.** Conversations were only searched by keyword. The worker now indexes each exchange of the Hermes session history in Qdrant every 10 minutes (secrets redacted), and recall finds a past conversation from a question worded differently. In the tests, five reworded questions in Portuguese and English each found their conversation; keyword search found none.
+- **Relevance gates on every source.** An unrelated question no longer pulls Fabric entries (the v0.3.0 known limit) or wiki chunks: Fabric needs the question's words, wiki and conversation results need a cosine threshold, and lexical fallback runs only when Qdrant is down. Thresholds are set per embedding model.
+- **Structured facts work out of the box.** `setup.sh` installs and selects Hermes' holographic fact provider (it left Hermes core in v1.0), with facts extracted from what you state. Facts whose trust fell below 0.3 are not injected.
+- **CREATIVE.md reaches the agent**, on each session's first turn; before, nothing loaded it.
+- **Decay works.** The weekly decay scan and a monthly near-duplicate report are scheduled; archived chunks leave recall; recalling a chunk resets its age.
+- **Install fixes.** On a machine where Hermes had not created `state.db` yet, the installer made a copy of an old Hermes schema that Hermes v1.0 refused; it now leaves Hermes' tables to Hermes and repairs a file broken that way. The worker runs as your user, so it can read `~/.hermes` whatever your UID.
+- **Use a multilingual local embedding model.** `nomic-embed-text` could not tell related from unrelated Portuguese text; the local one-liner now uses `qwen3-embedding:0.6b`.
+
+**How it was tested.** 109 offline tests, and on a disposable container with Hermes v1.0.0 and local embeddings: a clean install (23 passed, 0 failed), a re-run, conversations imported through Hermes, nine recall questions (six found the right item, three unrelated ones got nothing), archived and decay checks, and the scheduled scripts run exactly as cron runs them.
+
+**Known limits.**
+- Not tested with a live agent answering from the recalled context, nor with the default paid embedding model, whose thresholds (0.55) were not re-measured.
+- Semantic recall also brings near subjects: a firewall question about the file server recalled the backup conversation.
+- A short first message such as a greeting can score just above the threshold and get context injected.
+- Each indexed exchange costs one embedding call: free locally, billed with OpenRouter.
+- `setup.sh` does not compare `EMBEDDING_DIMS` with an existing collection, and keeps existing thresholds when you switch models (see the install guide).
+
+---
+
 ## What's New in v0.3.1
 
 Two contributed fixes, with tests:
