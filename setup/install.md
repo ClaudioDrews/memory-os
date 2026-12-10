@@ -73,7 +73,7 @@ python setup/setup_db.py
 
 | Database | Tables |
 |---|---|
-| `state.db` | `sessions`, `messages`, `messages_fts` (FTS5), `messages_fts_trigram`, `lineage`, `reflection_budget`, `compression_locks`, `schema_version`, `state_meta` |
+| `state.db` | `lineage`, `reflection_budget` (Hermes creates and migrates its own session tables in the same file) |
 | `memory_store.db` | `entities`, `facts`, `facts_fts` (FTS5), `fact_entities`, `memory_banks` |
 
 Options:

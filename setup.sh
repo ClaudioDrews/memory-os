@@ -284,6 +284,23 @@ fi
 # ──────────────────────────────────────────────────────────────────────────────
 banner "Phase 4: Database Setup"
 
+# Memory OS up to v0.3.1 created Hermes' session tables in state.db with an
+# old schema when the file did not exist yet; Hermes v1.0 then refuses the
+# file ("no such index: idx_messages_session"). Hermes' own repair keeps the
+# sessions and messages. Only a file that already has session tables is
+# checked: one with only Memory OS tables is initialised by Hermes itself.
+STATE_DB_FILE="${HERMES_HOME}/state.db"
+if command -v hermes >/dev/null 2>&1 && [ -f "${STATE_DB_FILE}" ] \
+   && python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute("select 1 from sqlite_master where name=\"messages\"").fetchone() else 1)' "${STATE_DB_FILE}" 2>/dev/null; then
+    if hermes sessions repair --check-only >/dev/null 2>&1; then
+        ok "Hermes session database opens cleanly"
+    elif hermes sessions repair </dev/null >/dev/null 2>&1; then
+        ok "Hermes session database repaired (a backup copy was kept next to it)"
+    else
+        warn "Hermes session database does not open cleanly — run: hermes sessions repair"
+    fi
+fi
+
 if [ -f "setup/setup_db.py" ]; then
     python3 setup/setup_db.py 2>&1 && \
         ok "SQLite databases created (state.db, memory_store.db)" || \

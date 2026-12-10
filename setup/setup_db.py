@@ -32,83 +32,12 @@ DEFAULT_MEMORY_DB = DEFAULT_HERMES_HOME / "memory_store.db"
 
 # ── Schema: state.db ───────────────────────────────────────────────────────
 
+# Only Memory OS's own tables. Hermes creates and migrates its session schema
+# (sessions, messages, FTS indexes, schema_version...) itself; a copy of an
+# older version of that schema made Hermes v1.0 refuse the file
+# ("no such index: idx_messages_session") when it did not exist yet.
 STATE_SCHEMA = """
--- Sessions table — one row per Hermes session
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    user_id TEXT,
-    model TEXT,
-    model_config TEXT,
-    system_prompt TEXT,
-    parent_session_id TEXT,
-    started_at REAL NOT NULL,
-    ended_at REAL,
-    end_reason TEXT,
-    message_count INTEGER DEFAULT 0,
-    tool_call_count INTEGER DEFAULT 0,
-    input_tokens INTEGER DEFAULT 0,
-    output_tokens INTEGER DEFAULT 0,
-    cache_read_tokens INTEGER DEFAULT 0,
-    cache_write_tokens INTEGER DEFAULT 0,
-    reasoning_tokens INTEGER DEFAULT 0,
-    billing_provider TEXT,
-    billing_base_url TEXT,
-    billing_mode TEXT,
-    estimated_cost_usd REAL,
-    actual_cost_usd REAL,
-    cost_status TEXT,
-    cost_source TEXT,
-    pricing_version TEXT,
-    title TEXT,
-    api_call_count INTEGER DEFAULT 0,
-    handoff_state TEXT,
-    handoff_platform TEXT,
-    handoff_error TEXT,
-    cwd TEXT,
-    rewind_count INTEGER NOT NULL DEFAULT 0,
-    archived INTEGER NOT NULL DEFAULT 0,
-    FOREIGN KEY (parent_session_id) REFERENCES sessions(id)
-);
-
--- Messages table — one row per user/assistant/tool message
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL REFERENCES sessions(id),
-    role TEXT NOT NULL,
-    content TEXT,
-    tool_call_id TEXT,
-    tool_calls TEXT,
-    tool_name TEXT,
-    timestamp REAL NOT NULL,
-    token_count INTEGER,
-    finish_reason TEXT,
-    reasoning TEXT,
-    reasoning_content TEXT,
-    reasoning_details TEXT,
-    codex_reasoning_items TEXT,
-    codex_message_items TEXT,
-    platform_message_id TEXT,
-    observed INTEGER DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
-);
-
--- FTS5 full-text search over message content (used by session_search)
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-    content,
-    content=messages,
-    content_rowid=id
-);
-
--- Trigram FTS5 index for substring/phrase matching
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_trigram USING fts5(
-    content,
-    tokenize='trigram',
-    content=messages,
-    content_rowid=id
-);
-
--- Lineage tracking — generation provenance for context enhancement
+-- Lineage — which chunks an answer was built from (context_enhancer)
 CREATE TABLE IF NOT EXISTS lineage (
     lineage_id TEXT PRIMARY KEY,
     session_id TEXT,
@@ -124,25 +53,6 @@ CREATE TABLE IF NOT EXISTS reflection_budget (
     hour_window TEXT PRIMARY KEY,
     count INTEGER DEFAULT 0,
     tokens_used INTEGER DEFAULT 0
-);
-
--- Compression locks — concurrency control for session compression
-CREATE TABLE IF NOT EXISTS compression_locks (
-    session_id TEXT PRIMARY KEY,
-    holder TEXT NOT NULL,
-    acquired_at REAL NOT NULL,
-    expires_at REAL NOT NULL
-);
-
--- Schema version tracking
-CREATE TABLE IF NOT EXISTS schema_version (
-    version INTEGER NOT NULL
-);
-
--- State metadata key-value store
-CREATE TABLE IF NOT EXISTS state_meta (
-    key TEXT PRIMARY KEY,
-    value TEXT
 );
 """
 
@@ -229,23 +139,6 @@ def create_database(db_path: Path, schema: str, dry_run: bool = False) -> bool:
         return False
 
 
-def insert_schema_version(db_path: Path, version: int = 1) -> None:
-    """Record the schema version if the table exists and is empty."""
-    try:
-        conn = sqlite3.connect(str(db_path))
-        existing = conn.execute(
-            "SELECT COUNT(*) FROM schema_version"
-        ).fetchone()[0]
-        if existing == 0:
-            conn.execute(
-                "INSERT INTO schema_version (version) VALUES (?)", (version,)
-            )
-            conn.commit()
-        conn.close()
-    except sqlite3.Error:
-        pass  # table might not exist (not state.db)
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Memory OS — Database Setup"
@@ -284,9 +177,6 @@ def main():
 
     # ── Create state.db ──
     ok_state = create_database(state_path, STATE_SCHEMA, args.dry_run)
-
-    if ok_state and not args.dry_run:
-        insert_schema_version(state_path, version=1)
 
     # ── Create memory_store.db ──
     ok_memory = create_database(memory_path, MEMORY_SCHEMA, args.dry_run)
