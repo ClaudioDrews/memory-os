@@ -327,6 +327,11 @@ def on_session_start(session_id="", platform="", **kwargs):
     return {"context": context} if context else None
 
 
+# Cosine a wiki chunk needs to be injected. The scale depends on the embedding
+# model; setup.sh writes a measured value for the configured model.
+_WIKI_SCORE_THRESHOLD = float(os.environ.get("ICARUS_WIKI_SCORE_THRESHOLD", "0.55"))
+
+
 def _creative_context():
     """The agent's open questions and learnings (the content of CREATIVE.md).
 
@@ -961,7 +966,7 @@ def pre_llm_call(session_id="", user_message="", is_first_turn=False, **kwargs):
     memory_warning = None
     if not is_social:
         qdrant_results, memory_warning, semantic_sessions = _semantic_recall(
-            user_message, top_k=2, threshold=0.55, session_id=session_id or "",
+            user_message, top_k=2, threshold=_WIKI_SCORE_THRESHOLD, session_id=session_id or "",
         )
     else:
         semantic_sessions = []

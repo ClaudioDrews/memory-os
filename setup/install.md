@@ -178,11 +178,24 @@ endpoint and make `EMBEDDING_DIMS` match the model, before the first start:
 
 ```bash
 export EMBEDDING_API_BASE=http://host.docker.internal:11434/v1   # Ollama on the host
-export EMBEDDING_MODEL=nomic-embed-text
-export EMBEDDING_DIMS=768
+export EMBEDDING_MODEL=qwen3-embedding:0.6b      # ollama pull qwen3-embedding:0.6b
+export EMBEDDING_DIMS=1024
 export EMBEDDING_API_KEY=            # not needed for a local endpoint
 bash setup.sh
 ```
+
+Use a multilingual model. `nomic-embed-text` (768) works for English, but on
+Portuguese it ranked an unrelated conversation above the right one and no
+threshold separated related from unrelated text; `qwen3-embedding:0.6b` and
+`bge-m3` did.
+
+**Relevance thresholds.** Wiki chunks and past conversations are injected only
+above a cosine threshold, and each model has its own scale. `setup.sh` writes
+measured values for the configured model to the profile `.env`
+(`ICARUS_WIKI_SCORE_THRESHOLD`, `SESSION_SCORE_THRESHOLD`): 0.35 for
+`qwen3-embedding:0.6b`, 0.42 for `bge-m3`, 0.55 for `qwen/qwen3-embedding-8b`
+and for models it has no measurement for. The installer only adds missing
+keys, so after switching models edit both values by hand.
 
 The collection is created with `EMBEDDING_DIMS` dimensions on first start; if you
 change the model afterwards, recreate the collection (see Troubleshooting).

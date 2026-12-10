@@ -12,7 +12,7 @@ This installs everything: Docker stack (Redis + Qdrant + Worker), Icarus plugin,
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/ClaudioDrews/memory-os/main/setup.sh | \
-  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768 bash
+  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=qwen3-embedding:0.6b EMBEDDING_DIMS=1024 bash
 ```
 
 `setup.sh` installs the Python dependencies for you, into both interpreters that

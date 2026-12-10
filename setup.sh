@@ -497,7 +497,7 @@ elif [ "${EMBEDDING_API_BASE#*openrouter.ai}" != "${EMBEDDING_API_BASE}" ]; then
     echo -e "  ${YELLOW}No API key found for OpenRouter, the configured embedding endpoint.${NC}"
     echo "  The worker needs an embedding-capable API key (OpenRouter or compatible)."
     echo "  Press Enter to skip and point EMBEDDING_API_BASE at a local endpoint instead"
-    echo "  (e.g. Ollama: EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768)."
+    echo "  (e.g. Ollama: EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=qwen3-embedding:0.6b EMBEDDING_DIMS=1024)."
     echo ""
     if [ -t 0 ]; then
         read -r -p "  Paste your API key (e.g. sk-or-v1-...), or Enter to skip: " OPENROUTER_KEY || OPENROUTER_KEY=""
@@ -511,7 +511,7 @@ elif [ "${EMBEDDING_API_BASE#*openrouter.ai}" != "${EMBEDDING_API_BASE}" ]; then
         fail "No embedding provider: OpenRouter is the default embedding endpoint and no key was found"
         info "Either put OPENROUTER_API_KEY in ${ENV_FILE} (paid embeddings, ${EMBEDDING_MODEL}),"
         info "or re-run with a local endpoint, for example:"
-        info "  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=nomic-embed-text EMBEDDING_DIMS=768 bash setup.sh"
+        info "  EMBEDDING_API_BASE=http://host.docker.internal:11434/v1 EMBEDDING_MODEL=qwen3-embedding:0.6b EMBEDDING_DIMS=1024 bash setup.sh"
         info "The steps already done are safe to repeat."
         exit 1
     fi
@@ -663,6 +663,27 @@ add_env "EMBEDDING_API_KEY" "${EMBEDDING_API_KEY}"
 add_env "EMBEDDING_REQUEST_TIMEOUT" "30"
 add_env "EMBEDDING_REQUEST_RETRIES" "1"
 add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
+# Relevance thresholds are cosines, and each embedding model has its own
+# scale: a gate that separates related from unrelated text for one model
+# lets everything through, or nothing, for another. Measured on Portuguese
+# and English probes in the v0.4.0 tests (docs/validation/v0.4.0.summary.md);
+# the 8b value is the one used since v0.2 and was not re-measured.
+case "${EMBEDDING_MODEL}" in
+    *qwen3-embedding*0.6b*) WIKI_THRESHOLD=0.35; SESSION_THRESHOLD=0.35 ;;
+    *bge-m3*)               WIKI_THRESHOLD=0.42; SESSION_THRESHOLD=0.42 ;;
+    *nomic-embed-text*)
+        WIKI_THRESHOLD=0.62; SESSION_THRESHOLD=0.62
+        warn "nomic-embed-text cannot tell related from unrelated text outside English; recall will be noisy or empty"
+        info "Prefer a multilingual model: ollama pull qwen3-embedding:0.6b (EMBEDDING_DIMS=1024)"
+        ;;
+    *qwen3-embedding*8b*)   WIKI_THRESHOLD=0.55; SESSION_THRESHOLD=0.55 ;;
+    *)
+        WIKI_THRESHOLD=0.55; SESSION_THRESHOLD=0.55
+        info "No measured relevance thresholds for ${EMBEDDING_MODEL}; using 0.55 (ICARUS_WIKI_SCORE_THRESHOLD, SESSION_SCORE_THRESHOLD in ${ENV_FILE})"
+        ;;
+esac
+add_env "ICARUS_WIKI_SCORE_THRESHOLD" "${WIKI_THRESHOLD}"
+add_env "SESSION_SCORE_THRESHOLD" "${SESSION_THRESHOLD}"
 add_env "COLLECTION_NAME" "${COLLECTION_NAME}"
 add_env "LLM_BACKEND" "${LLM_BACKEND}"
 add_env "OLLAMA_BASE_URL" "$(host_reachable "${OLLAMA_BASE_URL}")"

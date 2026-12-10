@@ -399,7 +399,7 @@ def search_knowledge_base(
 
 
 SESSION_COLLECTION = os.environ.get("SESSION_COLLECTION") or f"{COLLECTION}_sessions"
-SESSION_SCORE_THRESHOLD = float(os.environ.get("SESSION_SCORE_THRESHOLD", "0.6"))
+SESSION_SCORE_THRESHOLD = float(os.environ.get("SESSION_SCORE_THRESHOLD", "0.55"))
 
 
 def search_sessions_semantic(
