@@ -524,13 +524,41 @@ REDIS_PW="${REDIS_PASSWORD:-}"
 if [ -z "$REDIS_PW" ] && [ -f "$ENV_FILE" ]; then REDIS_PW=$(sed -n 's/^REDIS_PASSWORD=//p' "$ENV_FILE" | head -1); fi
 REDIS_PW="${REDIS_PW:-$(openssl rand -hex 16)}"
 
+# Qdrant API key. Qdrant only checks the api-key header when it was started
+# with one (docker/docker-compose.yml unsets it when empty), so without a key
+# anything that can reach the port reads and writes the vector store. An
+# existing key wins - environment variable first, then a key the profile .env
+# already holds (one written by hand has to keep working: it is what the host
+# scripts send), then the Compose env file a previous run wrote - and a new
+# one is generated otherwise. The value is never printed.
+QDRANT_KEY_PREV=""
+if [ -f "${DOCKER_ENV_FILE}" ]; then QDRANT_KEY_PREV="$(compose_value QDRANT_API_KEY)"; fi
+QDRANT_KEY_HERMES=""
+if [ -f "${ENV_FILE}" ]; then
+    # First line wins, like hermes_env.load_profile_env(); quotes a hand-edited
+    # line may carry are not part of the key.
+    QDRANT_KEY_HERMES="$(sed -n 's/^QDRANT_API_KEY=//p' "${ENV_FILE}" | head -1 | tr -d "\"'")"
+fi
+QDRANT_KEY="${QDRANT_API_KEY:-}"
+[ -n "${QDRANT_KEY}" ] || QDRANT_KEY="${QDRANT_KEY_HERMES}"
+[ -n "${QDRANT_KEY}" ] || QDRANT_KEY="${QDRANT_KEY_PREV}"
+[ -n "${QDRANT_KEY}" ] || QDRANT_KEY="$(openssl rand -hex 24)"
+# Qdrant reads its key when the container starts, so a container that ran
+# without one keeps serving without one until it is recreated.
+QDRANT_KEY_CHANGED=0
+QDRANT_KEY_ADDED=0
+if [ -f "${DOCKER_ENV_FILE}" ] && [ "${QDRANT_KEY}" != "${QDRANT_KEY_PREV}" ]; then
+    QDRANT_KEY_CHANGED=1
+    if [ -z "${QDRANT_KEY_PREV}" ]; then QDRANT_KEY_ADDED=1; fi
+fi
+
 # Create Docker Compose .env
 if [ -n "${PROFILE_NAME}" ]; then STACK_FABRIC="${HERMES_HOME}/fabric"; else STACK_FABRIC="${VAULT_PATH}/fabric"; fi
 umask 077
 cat > "${DOCKER_ENV_FILE}" << DOCKERENV
 OPENROUTER_API_KEY=${OPENROUTER_KEY}
 REDIS_PASSWORD=${REDIS_PW}
-QDRANT_API_KEY=${QDRANT_API_KEY}
+QDRANT_API_KEY=${QDRANT_KEY}
 QDRANT_HOST_PORT=${QDRANT_HOST_PORT}
 REDIS_HOST_PORT=${REDIS_HOST_PORT}
 EMBEDDING_API_BASE=${EMBEDDING_API_BASE}
@@ -570,6 +598,18 @@ fi
 
 # Start everything
 info "Starting containers..."
+# A Qdrant container that was started with a different key, or with none,
+# keeps its old configuration until it is recreated.
+if [ "${QDRANT_KEY_CHANGED}" -eq 1 ]; then
+    if [ "${QDRANT_KEY_ADDED}" -eq 1 ]; then
+        info "Qdrant had no API key - recreating its container so the new key takes effect"
+    fi
+    if compose up -d --force-recreate qdrant 2>&1 | tail -3; then
+        :
+    else
+        fail "Could not recreate the Qdrant container for its API key - run: docker compose --env-file ${DOCKER_ENV_FILE} -p ${COMPOSE_PROJECT_NAME} up -d --force-recreate qdrant"
+    fi
+fi
 if compose up -d 2>&1; then
     ok "Docker stack started (redis, qdrant, worker)"
 else
@@ -677,9 +717,10 @@ add_env() {
 }
 
 # Same, but an existing line is replaced in place. add_env never overwrites,
-# so a value that was measured again (the relevance thresholds below) could
-# never reach an installation that already ran the installer. Every other key
-# keeps add_env's append-if-missing behaviour.
+# so a value that was measured again (the relevance thresholds below) or that
+# has to match what Qdrant was started with (the API key) could never reach an
+# installation that already ran the installer. Every other key keeps add_env's
+# append-if-missing behaviour.
 set_env() {
     local key="$1"
     local value="$2"
@@ -772,6 +813,7 @@ add_env "OLLAMA_BASE_URL" "$(host_reachable "${OLLAMA_BASE_URL}")"
 add_env "OLLAMA_MODEL" "${OLLAMA_MODEL}"
 add_env "HERMES_AGENT_NAME" "${PROFILE_NAME:-hermes}"
 add_env "QDRANT_URL" "http://127.0.0.1:${QDRANT_HOST_PORT}"
+set_env "QDRANT_API_KEY" "${QDRANT_KEY}"
 add_env "REDIS_HOST" "127.0.0.1"
 add_env "REDIS_PORT" "${REDIS_HOST_PORT}"
 add_env "WIKI_ROOT" "${VAULT_PATH}/wiki"

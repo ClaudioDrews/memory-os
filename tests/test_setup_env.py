@@ -2,7 +2,8 @@
 
 The relevance thresholds are measured again per model, so re-running the
 installer has to update ICARUS_WIKI_SCORE_THRESHOLD and SESSION_SCORE_THRESHOLD
-in a Hermes .env that already has them; every other key keeps add_env's
+in a Hermes .env that already has them, and so does the Qdrant API key, which
+has to match the key Qdrant was started with; every other key keeps add_env's
 append-if-missing behaviour.
 """
 from pathlib import Path

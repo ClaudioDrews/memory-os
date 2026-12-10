@@ -165,7 +165,7 @@ def find_near_duplicates(chunks: List[Dict],
         log_message("   Fallback não disponível — pulando dedup.")
         return []
 
-    client = QdrantClient(url=QDRANT_URL)
+    client = QdrantClient(url=QDRANT_URL, api_key=QDRANT_API_KEY or None)
     BATCH_SIZE = max(1, min(200, n // 10 + 1))  # escala com tamanho da coleção
     candidates = []
     ids_seen = set()
