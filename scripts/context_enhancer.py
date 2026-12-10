@@ -30,6 +30,19 @@ from pathlib import Path
 import time
 from datetime import datetime, timezone
 
+# ─── Profile environment ───────────────────────────────────────────────────
+# The installer writes the host-side configuration (WIKI_ROOT, QDRANT_API_KEY,
+# the thresholds) into the profile's .env, which neither cron nor a Hermes
+# plugin process necessarily exports. Values already in the environment win.
+# The scripts dir has to be importable both when this file runs standalone and
+# when it is imported as a package module (e.g. from the repo root in tests).
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from hermes_env import hermes_home, state_db, query_telemetry_log, load_profile_env
+
+load_profile_env()
+
 # ─── Config ────────────────────────────────────────────────────────────────
 OPENROUTER_KEY = os.environ.get("OPENROUTER_API_KEY")
 if not OPENROUTER_KEY:
@@ -109,13 +122,6 @@ def _fastembed_sitepkgs() -> str:
     return path
 
 # Lineage config (profile-aware)
-# Ensure the scripts dir is importable both when run standalone and when
-# imported as a package module (e.g. from the repo root in tests).
-_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
-if _SCRIPTS_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPTS_DIR)
-from hermes_env import hermes_home, state_db, query_telemetry_log
-
 LINEAGE_DB = os.environ.get("STATE_DB_PATH", str(state_db()))
 
 # Telemetry config
@@ -524,10 +530,24 @@ def tokenize_query(text: str) -> List[str]:
     return [t for t in tokens if t not in stopwords and len(t) > 2]
 
 
+def wiki_root() -> str:
+    """The wiki directory to search when the caller names none.
+
+    setup.sh writes WIKI_ROOT into the profile .env; WIKI_PATH is the older
+    name and still wins when something sets it. ~/vault/wiki is only a last
+    resort. Resolved per call: the environment can change after import.
+    """
+    for name in ("WIKI_PATH", "WIKI_ROOT"):
+        value = os.environ.get(name, "").strip()
+        if value:
+            return os.path.expanduser(value)
+    return os.path.expanduser("~/vault/wiki")
+
+
 def lexical_search_in_vault(
     query_terms: List[str],
     top_k: int = TOP_K_DEFAULT,
-    vault_root: str = os.environ.get("WIKI_PATH", os.path.expanduser("~/vault/wiki"))
+    vault_root: Optional[str] = None
 ) -> List[Dict]:
     """
     Lexical search in .md files under vault/wiki/.
@@ -535,6 +555,12 @@ def lexical_search_in_vault(
     Return top-k simulated chunks (or entire file if small).
     """
     if not query_terms:
+        return []
+    if vault_root is None:
+        vault_root = wiki_root()
+    if not os.path.isdir(vault_root):
+        print(f"[CE-WARNING] Lexical fallback: {vault_root} is not a directory "
+              f"(set WIKI_ROOT in the profile .env)", file=sys.stderr)
         return []
 
     md_files = glob.glob(f"{vault_root}/**/*.md", recursive=True)

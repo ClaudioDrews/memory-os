@@ -419,7 +419,9 @@ def _semantic_recall(query, top_k=2, threshold=0.72, session_id=None, session_to
             score_threshold=threshold,
         )
         error = embedding.error
-        if error is None and level in ("lexical", "sqlite"):
+        # "none" means every level failed: Qdrant (or the embedding) was
+        # unavailable and the lexical and SQLite levels found nothing.
+        if error is None and level in ("lexical", "sqlite", "none"):
             error = "qdrant_semantic_search_unavailable"
         if error is None and sparse is None and getattr(context_enhancer, "SPARSE_ERROR", None) == "fastembed_not_installed":
             # Hybrid search is a documented feature; without fastembed its
