@@ -327,6 +327,50 @@ else
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Phase 5a: Structured facts (layer 3)
+# ──────────────────────────────────────────────────────────────────────────────
+# Facts with trust scores, entities and HRR recall come from Hermes'
+# "holographic" memory provider, which left Hermes core in v1.0 and installs
+# from the plugin catalog. Without it nothing writes memory_store.db and the
+# [facts] block Icarus injects stays empty. auto_extract stores the user's
+# stated preferences and decisions as facts without a model call. A provider
+# the user already chose is left alone: Hermes runs one external provider.
+banner "Phase 5a: Structured facts"
+
+memory_provider() {  # memory.provider from config.yaml ("" when unset)
+    [ -f "${HERMES_HOME}/config.yaml" ] || return 0
+    awk '/^memory:/{m=1;next} m&&/^[^[:space:]#]/{m=0} m&&/^[[:space:]]+provider:/{sub(/^[[:space:]]+provider:[[:space:]]*/,"");sub(/[[:space:]]*#.*/,"");gsub(/["\047]/,"");print;exit}' "${HERMES_HOME}/config.yaml"
+}
+
+if command -v hermes >/dev/null 2>&1; then
+    CURRENT_PROVIDER="$(memory_provider)"
+    case "${CURRENT_PROVIDER}" in
+        ""|none|null|None|"~")
+            if [ -d "${HERMES_HOME}/plugins/holographic" ]; then
+                hermes plugins enable holographic >/dev/null 2>&1 || true
+            else
+                hermes plugins install holographic --yes-deps --enable </dev/null >/dev/null 2>&1 || true
+            fi
+            hermes config set memory.provider holographic >/dev/null 2>&1 || true
+            if [ -d "${HERMES_HOME}/plugins/holographic" ] && [ "$(memory_provider)" = "holographic" ]; then
+                hermes config set plugins.hermes-memory-store.auto_extract true >/dev/null 2>&1 || true
+                ok "Fact provider installed and active (holographic, auto_extract on)"
+            else
+                warn "Fact provider not installed — run: hermes plugins install holographic --enable"
+            fi
+            ;;
+        holographic)
+            ok "Fact provider already active (holographic)"
+            ;;
+        *)
+            warn "Memory provider '${CURRENT_PROVIDER}' is active; Memory OS facts need holographic (left unchanged)"
+            ;;
+    esac
+else
+    warn "'hermes' not on PATH — install facts later: hermes plugins install holographic --enable"
+fi
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Phase 5b: Context Enhancer Symlink
 # ──────────────────────────────────────────────────────────────────────────────
 banner "Phase 5b: Context Enhancer"

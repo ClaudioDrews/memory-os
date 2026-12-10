@@ -582,6 +582,11 @@ def _search_sessions(query, current_session_id="", top_k=2):
 
 # ── fact_store search (FTS5 over memory_store.db) ────────────
 
+# Facts rated unhelpful lose trust (fact_feedback); below the provider's own
+# default min_trust_threshold they are not injected.
+_FACT_MIN_TRUST = float(os.environ.get("ICARUS_FACT_MIN_TRUST", "0.3"))
+
+
 def _search_facts(query, top_k=3):
     """FTS5 search over durable facts in memory_store.db.
 
@@ -610,10 +615,11 @@ def _search_facts(query, top_k=3):
             FROM facts_fts
             JOIN facts f ON f.fact_id = facts_fts.rowid
             WHERE facts_fts MATCH ?
+              AND COALESCE(f.trust_score, 0.5) >= ?
             ORDER BY rank
             LIMIT ?
             """,
-            (fts_query, top_k),
+            (fts_query, _FACT_MIN_TRUST, top_k),
         ).fetchall()
         con.close()
     except Exception as e:
