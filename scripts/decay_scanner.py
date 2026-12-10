@@ -5,7 +5,9 @@ Script de arquivamento seletivo de chunks IA-generated com baixa importância.
 Roda via cron semanal (0 3 * * 0).
 
 Regras:
-- source_type in ["human", "procedural"] → exempt (nunca arquiva)
+- source_type == "human" (arquivos do vault) → nunca arquiva; se o decay ficou
+  abaixo do limiar, vira alerta semanal para revisão manual
+- source_type == "procedural" → exempt (nunca arquiva)
 - importance_score >= 0.7 → exempt
 - archived == True → skip (já arquivado)
 - half_life: 90d se importance_score >= 0.3, senão 30d
@@ -40,6 +42,10 @@ QDRANT_AUTH = {"api-key": QDRANT_API_KEY} if QDRANT_API_KEY else {}
 SCROLL_LIMIT = 100  # paginação Qdrant
 LOG_DIR = logs_dir()
 LOG_FILE = LOG_DIR / "decay_scanner.log"
+# Última lista de pontos do vault parados, para revisão manual. O fluxo
+# documentado só escreve source_type=human, que nunca é arquivado; sem este
+# arquivo a varredura semanal não dizia nada sobre eles.
+ALERT_FILE = LOG_DIR / "decay_vault_alerts.json"
 
 # ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -69,6 +75,15 @@ def calculate_decay_score(last_accessed_at: str, importance_score: float) -> flo
     
     decay_score = math.exp(-math.log(2) * age_days / half_life)
     return decay_score
+
+
+def age_days(last_accessed_at: str) -> float:
+    """Idade em dias de um timestamp ISO; 0.0 quando inválido."""
+    try:
+        last = datetime.fromisoformat(last_accessed_at.replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return 0.0
+    return max(0.0, (datetime.now(timezone.utc) - last).total_seconds() / 86400)
 
 
 def ensure_log_dir():
@@ -187,6 +202,7 @@ def main():
         "scanned": 0,
         "archived": 0,
         "alerted": 0,
+        "stale_human": 0,
         "skipped_human": 0,
         "skipped_procedural": 0,
         "skipped_high_importance": 0,
@@ -195,6 +211,7 @@ def main():
     }
     
     alerts = []  # Lista de alertas (decay < threshold mas confidence >= 0.7)
+    vault_alerts = []  # Pontos do vault (human) abaixo do limiar, para revisão manual
     
     for point in scroll_chunks(collection):
         stats["scanned"] += 1
@@ -203,7 +220,12 @@ def main():
         payload = point.get("payload", {})
         
         source_type = payload.get("source_type", "unknown")
-        importance_score = payload.get("importance_score", 0.5)
+        # Pontos do vault agora chegam ao cálculo: um importance_score nulo
+        # não pode derrubar a varredura semanal.
+        try:
+            importance_score = float(payload.get("importance_score", 0.5))
+        except (TypeError, ValueError):
+            importance_score = 0.5
         archived = payload.get("archived", False)
         last_accessed_at = payload.get("last_accessed_at", payload.get("created_at", now_iso()))
         confidence_score = payload.get("confidence_score", 1.0)
@@ -213,9 +235,27 @@ def main():
             stats["skipped_already_archived"] += 1
             continue
         
-        # Skip: humano (exempt)
+        # Vault (human): nunca arquiva. Se ficou velho, vira alerta para revisão
+        # manual — é o único tipo de ponto que o fluxo documentado escreve, e
+        # antes o scanner o ignorava sem dizer nada.
         if source_type == "human":
-            stats["skipped_human"] += 1
+            decay_score = calculate_decay_score(last_accessed_at, importance_score)
+            if decay_score < args.threshold:
+                stats["stale_human"] += 1
+                days = age_days(last_accessed_at)
+                label = payload.get("file_path") or payload.get("title") or "sem caminho"
+                vault_alerts.append({
+                    "point_id": point_id,
+                    "file_path": payload.get("file_path", ""),
+                    "title": payload.get("title", ""),
+                    "decay_score": round(decay_score, 4),
+                    "importance_score": round(importance_score, 2),
+                    "age_days": round(days, 1),
+                    "reason": "ponto do vault (source_type=human) abaixo do limiar — nunca arquivado automaticamente; revisão manual recomendada",
+                })
+                log_message(f"  ⚠️ ALERTA VAULT: ponto {point_id} ({label}) parado há {days:.0f} dias (decay={decay_score:.4f}) — revisão manual recomendada")
+            else:
+                stats["skipped_human"] += 1
             continue
         
         # Skip: procedural (exempt)
@@ -241,7 +281,7 @@ def main():
                     "decay_score": round(decay_score, 4),
                     "confidence_score": round(confidence_score, 2),
                     "importance_score": round(importance_score, 2),
-                    "age_days": round((datetime.now(timezone.utc) - datetime.fromisoformat(last_accessed_at.replace("Z", "+00:00"))).total_seconds() / 86400, 1),
+                    "age_days": round(age_days(last_accessed_at), 1),
                     "reason": "decay < threshold mas confidence >= 0.7 — revisão manual recomendada",
                 })
                 log_message(f"  ⚠️ ALERTA: ponto {point_id} (decay={decay_score:.4f}, confidence={confidence_score:.2f}) — revisão manual recomendada")
@@ -263,12 +303,14 @@ def main():
         "scanned": stats["scanned"],
         "archived": stats["archived"],
         "alerted": stats["alerted"],
+        "stale_human": stats["stale_human"],
         "skipped_human": stats["skipped_human"],
         "skipped_procedural": stats["skipped_procedural"],
         "skipped_high_importance": stats["skipped_high_importance"],
         "skipped_already_archived": stats["skipped_already_archived"],
         "failed": stats["failed"],
         "alerts": alerts,
+        "vault_alerts": vault_alerts,
     }
     
     log_message("=" * 60)
@@ -277,6 +319,7 @@ def main():
     log_message(f"  Escanados:              {stats['scanned']}")
     log_message(f"  Arquivados:             {stats['archived']}")
     log_message(f"  Alertas (decay+conf.):  {stats['alerted']}")
+    log_message(f"  Alertas vault (human):  {stats['stale_human']}")
     log_message(f"  Skipped human:          {stats['skipped_human']}")
     log_message(f"  Skipped procedural:     {stats['skipped_procedural']}")
     log_message(f"  Skipped high imp.:      {stats['skipped_high_importance']}")
@@ -287,6 +330,20 @@ def main():
     # JSON report to stderr (parseável)
     print(json.dumps(report, ensure_ascii=False, indent=2), file=sys.stderr)
     
+    # Alertas de vault para revisão manual. O arquivo é substituído a cada
+    # execução, para refletir sempre a última.
+    if not args.dry_run:
+        try:
+            ensure_log_dir()
+            ALERT_FILE.write_text(json.dumps({
+                "timestamp": report["timestamp"],
+                "collection": collection,
+                "threshold": args.threshold,
+                "alerts": vault_alerts,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            log_message(f"❌ Falha ao gravar {ALERT_FILE}: {e}")
+
     log_message("✅ Decay scanner completo.")
 
 
