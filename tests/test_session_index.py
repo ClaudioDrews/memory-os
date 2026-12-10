@@ -274,6 +274,29 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await si.index_sessions(self.qdrant, now=NOW))["status"], "idle")
         self.assertEqual(len({p.id for p in self.upserted()}), 5)
 
+    async def test_batch_cut_inside_an_exchange_keeps_the_final_reply(self):
+        # Session "a" is cut by the batch in the middle of its second exchange;
+        # session "b" owns the last row of the batch, so the cut exchange's
+        # last id is not the batch's last id.
+        make_state_db(self.db, [
+            ("a", "user", "q1", NOW - 9000),
+            ("a", "assistant", "a1", NOW - 8995),
+            ("a", "user", "q2", NOW - 8990),
+            ("a", "assistant", "resposta parcial", NOW - 8985),
+            ("b", "user", "outra pergunta", NOW - 8980),
+            ("a", "assistant", "resposta final", NOW - 8975),
+        ])
+        with patch.object(si, "READ_BATCH", 5):
+            first = await si.index_sessions(self.qdrant, now=NOW)
+            self.assertEqual(first["indexed"], 1)  # the cut exchange waits
+            self.assertEqual(first["checkpoint"], 2)
+            second = await si.index_sessions(self.qdrant, now=NOW)
+        self.assertEqual(second["indexed"], 1)
+        texts = {p.payload["user_message_id"]: p.payload["text"] for p in self.upserted()}
+        self.assertEqual(sorted(texts), [1, 3])
+        self.assertIn("resposta parcial", texts[3])
+        self.assertIn("resposta final", texts[3])
+
     async def test_batch_boundary_does_not_cut_an_exchange(self):
         rows = []
         for i in range(3):

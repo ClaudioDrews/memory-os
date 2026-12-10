@@ -173,6 +173,29 @@ def read_messages(db_path: str, after_id: int, limit: int = READ_BATCH) -> list[
         con.close()
 
 
+def sessions_continuing_after(db_path: str, last_id: int) -> set[str]:
+    """Sessions that still have user or assistant rows after last_id.
+
+    The read batch stops at READ_BATCH rows, so the last exchange of each of
+    these sessions was read incomplete.
+    """
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        cols = _columns(con, "messages")
+        if not {"id", "session_id", "role"} <= cols:
+            return set()
+        where = ["m.id > ?", "m.role IN ('user', 'assistant')"]
+        if "active" in cols:
+            where.append("COALESCE(m.active, 1) = 1")
+        rows = con.execute(
+            f"SELECT DISTINCT m.session_id FROM messages m WHERE {' AND '.join(where)}",
+            (last_id,),
+        ).fetchall()
+        return {row[0] for row in rows}
+    finally:
+        con.close()
+
+
 def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_SECONDS) -> list[dict]:
     """Group rows into exchanges; mark each one closed or still open."""
     by_session: dict[str, list[dict]] = {}
@@ -232,16 +255,23 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
 
     now = time.time() if now is None else now
     state = _load_state(SESSION_INDEX_STATE)
-    rows = read_messages(STATE_DB_PATH, state["checkpoint"])
+    rows = read_messages(STATE_DB_PATH, state["checkpoint"], READ_BATCH)
     if not rows:
         return {"status": "idle", "indexed": 0}
 
     await ensure_collection(qdrant, SESSION_COLLECTION)
     exchanges = build_exchanges(rows, now)
     if len(rows) >= READ_BATCH:
-        # The batch may have cut the exchange at its boundary short.
-        for ex in exchanges:
-            if ex["last_id"] == rows[-1]["id"]:
+        # The batch ends at rows[-1]["id"]. Every session that still has rows
+        # after it was cut, whatever the id of its last row in the batch, so
+        # its last exchange waits for the next run instead of being indexed
+        # with a partial answer.
+        cut = sessions_continuing_after(STATE_DB_PATH, rows[-1]["id"])
+        last_of_session: dict[str, dict] = {}
+        for ex in exchanges:  # sorted by user_id, so the last one seen is the last exchange
+            last_of_session[ex["session_id"]] = ex
+        for ex in last_of_session.values():
+            if ex["session_id"] in cut:
                 ex["closed"] = False
 
     indexed = skipped = 0
