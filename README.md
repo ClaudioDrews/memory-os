@@ -210,6 +210,12 @@ The result: **memory-zero behavior** despite perfect injection. Every rediscover
 
 ---
 
+Try the bundled offline memory selection comparison.
+
+Run it now, within your browser:
+
+[![Run now](https://env.now/badges/run-now.svg)](https://env.now/bash+python/gh/ClaudioDrews/memory-os?entrypoint=scripts/collapse_eval.py)
+
 ## Why not mem0, Zep, Letta, or other providers?
 
 They are good memory systems, and most can run locally: mem0's open-source
