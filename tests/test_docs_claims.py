@@ -190,7 +190,7 @@ class ReadmeV040Tests(unittest.TestCase):
                          section.index('**Known limits.**')]
         self.assertIn('the decay scanner run the way cron runs it', tested)
         self.assertNotIn('not re-run on a VM', tested)
-        self.assertIn('were re-run on a second VM', tested)
+        self.assertIn('the branch was redeployed on the same VM', tested)
         documented = re.search(r': (\d+) unittest cases under `tests/`', tested)
         self.assertIsNotNone(documented, tested)
         self.assertEqual(int(documented.group(1)), count_tests(),
