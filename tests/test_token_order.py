@@ -4,6 +4,11 @@
 strings depends on its hash seed. Session and fact recall kept the first eight
 tokens of that set, so the same question built a different FTS query in every
 process and could miss the session that held the answer.
+
+Both layers now build the query from the question's own content words (F1, and
+the same rule for the fact layer after the retest): function, generic and
+instruction words are dropped, so "where", "does", "new" and "write" never
+reach the query.
 """
 import contextlib
 import json
@@ -25,6 +30,14 @@ TEXT = ("Where does the nightly restic backup write the encrypted backup "
         "snapshot for the new project Garca?")
 TOKENS = ["where", "does", "nightly", "restic", "backup", "write",
           "encrypted", "snapshot"]
+# What both layers keep: "where", "does" and "new" are function or generic
+# words, "write" is an instruction word ("write a sentence").
+CONTENT_TOKENS = ["nightly", "restic", "backup", "encrypted", "snapshot",
+                  "project", "garca"]
+# The same question with more content words, so the eight-token cap binds.
+LONG_TEXT = (TEXT[:-1] + " on the cluster Mirante with helm and kubectl?")
+LONG_TOKENS = ["nightly", "restic", "backup", "encrypted", "snapshot",
+               "project", "garca", "cluster"]
 
 
 class _RecordingCursor:
@@ -75,22 +88,24 @@ def temporary_profile():
             yield
 
 
-def session_tokens():
+def session_tokens(text=TEXT):
     with temporary_profile():
-        return fts_tokens(lambda: hooks._search_sessions(TEXT))
+        return fts_tokens(lambda: hooks._search_sessions(text))
 
 
-def fact_tokens():
+def fact_tokens(text=TEXT):
     with temporary_profile():
-        return fts_tokens(lambda: hooks._search_facts(TEXT))
+        return fts_tokens(lambda: hooks._search_facts(text))
 
 
 class TokenOrderTests(unittest.TestCase):
     def test_session_search_uses_the_first_eight_tokens_in_text_order(self):
-        self.assertEqual(session_tokens(), TOKENS)
+        self.assertEqual(session_tokens(), CONTENT_TOKENS)
+        self.assertEqual(session_tokens(LONG_TEXT), LONG_TOKENS)
 
     def test_fact_search_uses_the_first_eight_tokens_in_text_order(self):
-        self.assertEqual(fact_tokens(), TOKENS)
+        self.assertEqual(fact_tokens(), CONTENT_TOKENS)
+        self.assertEqual(fact_tokens(LONG_TEXT), LONG_TOKENS)
 
     def test_the_same_text_gives_the_same_tokens_twice(self):
         self.assertEqual(session_tokens(), session_tokens())
@@ -106,7 +121,7 @@ class TokenOrderTests(unittest.TestCase):
                     [sys.executable, str(ROOT / "tests" / "test_token_order.py"), "--tokens"],
                     capture_output=True, text=True, env=env, cwd=ROOT)
                 self.assertEqual(out.returncode, 0, out.stderr)
-                self.assertEqual(json.loads(out.stdout), TOKENS, seed)
+                self.assertEqual(json.loads(out.stdout), LONG_TOKENS, seed)
 
     def test_tokenize_still_returns_the_same_set(self):
         self.assertEqual(hooks._tokenize(TEXT),
@@ -115,6 +130,6 @@ class TokenOrderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--tokens":
-        print(json.dumps(session_tokens()))
+        print(json.dumps(session_tokens(LONG_TEXT)))
     else:
         unittest.main()

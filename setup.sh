@@ -254,12 +254,44 @@ MISSING_MODULE=""
 # pip --user - passes a plain import check and still fails in the gateway.
 # The scheduled scripts run as plain python3 from cron, without -I.
 IMPORT_FLAGS=""
+# The function that decides whether an install route worked: modules_import
+# runs the interpreter it installed into, hermes_runtime_imports runs the
+# store interpreter the way Hermes itself starts its runtime.
+IMPORT_CHECK="modules_import"
 modules_import() {  # <interpreter> <module>... - leaves the first failure in MISSING_MODULE
     local py="$1" module
     shift
     for module in "$@"; do
         # shellcheck disable=SC2086  # IMPORT_FLAGS is empty or a single flag
         if ! "${py}" ${IMPORT_FLAGS} -c "import ${module}" >/dev/null 2>&1; then
+            MISSING_MODULE="${module}"
+            return 1
+        fi
+    done
+    MISSING_MODULE=""
+    return 0
+}
+
+# Hermes v1.0 does not import from the store interpreter's own site-packages.
+# Every process it starts calls pm.environments.activate_dependencies(root) at
+# boot (hermes_bootstrap.py), which drops every site-packages entry from
+# sys.path and puts the committed dependency generation in its place:
+#   ~/.hermes/installs/<key>/environments/<generation>/venv
+# That venv is the environment the Icarus plugin and the context enhancer
+# import from, so it is the one that has to answer the imports below.
+hermes_runtime_imports() {  # <venv python> <module>... - leaves the first failure in MISSING_MODULE
+    local module
+    shift
+    for module in "$@"; do
+        if ! "${STORE_PY}" -I -c '
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from pm.environments import activate_dependencies
+activate_dependencies(root)
+__import__(sys.argv[2])
+' "${HERMES_AGENT_ROOT}" "${module}" >/dev/null 2>&1; then
             MISSING_MODULE="${module}"
             return 1
         fi
@@ -280,7 +312,7 @@ attempt_install() {  # <py> <label> <modules> <route> <command...>
     # what it needs: uv can report success while installing somewhere the
     # runtime never reads (the user site, which -I disables).
     # shellcheck disable=SC2086  # modules is a plain list of module names
-    if ! modules_import "${py}" ${modules}; then
+    if ! "${IMPORT_CHECK}" "${py}" ${modules}; then
         info "${route} reported success but ${MISSING_MODULE} does not import from ${py} - trying the next route"
         return 1
     fi
@@ -290,13 +322,25 @@ attempt_install() {  # <py> <label> <modules> <route> <command...>
 
 install_requirements() {
     # $1 = interpreter, $2 = label, $3 = "system" for the system python3,
-    # $4 = modules that must import from that interpreter afterwards
+    # "generation" for the plugin manager's committed venv, anything else for
+    # the runtime interpreter itself, $4 = modules that must import afterwards
     local py="$1" label="$2" kind="${3:-venv}" modules="$4"
     local usersite purelib
+    local -a packages=(-r "${REQ_FILE}")
     MISSING_MODULE=""
     if [ "${kind}" = "runtime" ]; then IMPORT_FLAGS="-I"; else IMPORT_FLAGS=""; fi
+    if [ "${kind}" = "generation" ]; then
+        # Exactly what the plugin and the enhancer import, and nothing else:
+        # this environment is built and owned by the plugin manager.
+        packages=(requests fastembed)
+        IMPORT_CHECK="hermes_runtime_imports"
+    else
+        IMPORT_CHECK="modules_import"
+    fi
     if [ "${kind}" = "system" ]; then
         DEPS_MANUAL_CMD="${UV_BIN:-uv} pip install --system --break-system-packages --python ${py} -r ${REQ_FILE}"
+    elif [ "${kind}" = "generation" ]; then
+        DEPS_MANUAL_CMD="${UV_BIN:-uv} pip install --python ${py} requests fastembed"
     else
         DEPS_MANUAL_CMD="${UV_BIN:-uv} pip install --python ${py} -r ${REQ_FILE}"
     fi
@@ -308,11 +352,11 @@ install_requirements() {
             usersite="$("${py}" -c 'import site; print(site.getusersitepackages())' 2>/dev/null || true)"
             if [ -n "${usersite}" ] && \
                attempt_install "${py}" "${label}" "${modules}" "uv --target" \
-                   "${UV_BIN}" pip install --quiet --target "${usersite}" --python "${py}" -r "${REQ_FILE}"; then
+                   "${UV_BIN}" pip install --quiet --target "${usersite}" --python "${py}" "${packages[@]}"; then
                 return 0
             fi
         elif attempt_install "${py}" "${label}" "${modules}" "uv" \
-                 "${UV_BIN}" pip install --quiet --python "${py}" -r "${REQ_FILE}"; then
+                 "${UV_BIN}" pip install --quiet --python "${py}" "${packages[@]}"; then
             return 0
         fi
         # The routes above can report success while the interpreter still
@@ -320,17 +364,17 @@ install_requirements() {
         # the user site), so the remaining ones are tried whenever the import
         # check fails: the interpreter's own environment, then its purelib.
         if attempt_install "${py}" "${label}" "${modules}" "uv --system" \
-               "${UV_BIN}" pip install --quiet --system --python "${py}" -r "${REQ_FILE}"; then
+               "${UV_BIN}" pip install --quiet --system --python "${py}" "${packages[@]}"; then
             return 0
         fi
         if attempt_install "${py}" "${label}" "${modules}" "uv --system --break-system-packages" \
-               "${UV_BIN}" pip install --quiet --system --break-system-packages --python "${py}" -r "${REQ_FILE}"; then
+               "${UV_BIN}" pip install --quiet --system --break-system-packages --python "${py}" "${packages[@]}"; then
             return 0
         fi
         purelib="$("${py}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null || true)"
         if [ -n "${purelib}" ] && \
            attempt_install "${py}" "${label}" "${modules}" "uv --target purelib" \
-               "${UV_BIN}" pip install --quiet --target "${purelib}" --python "${py}" -r "${REQ_FILE}"; then
+               "${UV_BIN}" pip install --quiet --target "${purelib}" --python "${py}" "${packages[@]}"; then
             return 0
         fi
     fi
@@ -338,22 +382,24 @@ install_requirements() {
         # --user keeps the system environment clean; --break-system-packages is
         # what a PEP 668 ("externally managed") interpreter requires.
         if attempt_install "${py}" "${label}" "${modules}" "pip --user" \
-               "${py}" -m pip install --quiet --user --break-system-packages -r "${REQ_FILE}" \
+               "${py}" -m pip install --quiet --user --break-system-packages "${packages[@]}" \
            || attempt_install "${py}" "${label}" "${modules}" "pip" \
-               "${py}" -m pip install --quiet --break-system-packages -r "${REQ_FILE}"; then
+               "${py}" -m pip install --quiet --break-system-packages "${packages[@]}"; then
             return 0
         fi
     fi
     # Report what this interpreter still cannot import, for the caller's message.
     # shellcheck disable=SC2086
-    modules_import "${py}" ${modules} || true
+    "${IMPORT_CHECK}" "${py}" ${modules} || true
     return 1
 }
 
 # Two interpreters matter, and they are not the same one:
 #   - the system python3 runs the scheduled scripts (wiki watcher, triggers);
 #   - the Hermes runtime imports the Icarus plugin and the context enhancer,
-#     so it needs requests and fastembed.
+#     so it needs requests and fastembed - from the environment Hermes
+#     activates at boot (the committed generation venv below, or the runtime
+#     interpreter itself on a Hermes without a plugin manager).
 DEPS_MISSING=0
 DEPS_MANUAL_CMD=""
 SYSTEM_PY="$(command -v python3 || true)"
@@ -370,11 +416,55 @@ fi
 # interpreter is the runtime whenever it exists: installing into the venv
 # instead left the v1.0 runtime unable to import fastembed, so hybrid search
 # never ran, while the installer reported success.
-HERMES_PY="${HERMES_HOME}/hermes-agent/venv/bin/python"
+#
+# That store interpreter is also a plugin-manager store entry: the digest
+# recorded in ~/.hermes/tools/facts.json covers every file in it, so anything
+# installed into it makes the digest mismatch and the next explicit sync
+# (hermes plugins enable|disable|install|update|remove, moving plugin
+# directories, hermes update, hermes pm install, hermes pm doctor --repair)
+# re-extracts the pristine interpreter and the packages are gone. Nothing
+# imports from it either (see hermes_runtime_imports above). So with a plugin
+# manager the packages go into the committed generation venv, which is what
+# Hermes activates at boot, and the store interpreter is only run to resolve
+# that venv and to verify the imports. icarus/plugin.yaml declares
+# python_dependencies: [requests, fastembed], so every generation the manager
+# builds - now and after the next sync - carries both.
+HERMES_AGENT_ROOT="${HERMES_HOME}/hermes-agent"
+HERMES_PY="${HERMES_AGENT_ROOT}/venv/bin/python"
+STORE_PY=""
 if [ -n "$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)" ]; then
-    HERMES_PY="$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)"
+    STORE_PY="$(newest "${HERMES_HOME}"/tools/python-*/bin/python3)"
+    HERMES_PY="${STORE_PY}"
 fi
-if [ -x "${HERMES_PY}" ]; then
+
+# committed_venv() answers with the environment Hermes selects at boot. It
+# answers with nothing when pm.environments cannot be imported (Hermes before
+# the plugin manager) or when no generation was committed yet, and it raises
+# when the recorded selection is broken - all three keep the old route below,
+# which installs into the runtime interpreter itself.
+GEN_VENV=""
+if [ -n "${STORE_PY}" ] && [ -x "${STORE_PY}" ]; then
+    GEN_VENV="$("${STORE_PY}" -I -c '
+import sys
+from pathlib import Path
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+from pm.environments import committed_venv
+venv = committed_venv(root)
+if venv is not None:
+    print(venv)
+' "${HERMES_AGENT_ROOT}" 2>/dev/null || true)"
+fi
+
+if [ -n "${GEN_VENV}" ] && [ -x "${GEN_VENV}/bin/python" ]; then
+    info "Hermes runtime environment: ${GEN_VENV} (store interpreter ${STORE_PY} left untouched)"
+    if install_requirements "${GEN_VENV}/bin/python" "Hermes runtime (plugin, context enhancer)" "generation" "${HERMES_MODULES}"; then
+        :
+    else
+        fail "Could not install dependencies into the Hermes runtime environment (${GEN_VENV}/bin/python)${MISSING_MODULE:+ (${MISSING_MODULE} does not import)} - run: ${DEPS_MANUAL_CMD}"
+        DEPS_MISSING=1
+    fi
+elif [ -x "${HERMES_PY}" ]; then
     if install_requirements "${HERMES_PY}" "Hermes runtime (plugin, context enhancer)" "runtime" "${HERMES_MODULES}"; then
         :
     else
@@ -496,6 +586,15 @@ if command -v hermes >/dev/null 2>&1; then
             warn "Memory provider '${CURRENT_PROVIDER}' is active; Memory OS facts need holographic (left unchanged)"
             ;;
     esac
+    if [ "$(memory_provider)" = "holographic" ]; then
+        # Measured on the test VM (December 2026): with auto_extract on, the
+        # provider stored no fact in any session. Its rule set has patterns for
+        # English, Russian, French, Spanish and Chinese, none for Portuguese,
+        # and a one-shot session (hermes -z) ends before the memory shutdown
+        # that runs extraction. Facts written with the fact_store tool were
+        # stored and recalled normally.
+        info "Automatic fact extraction is on, but it stored no fact in the release tests: the provider has no Portuguese patterns and a one-shot session (hermes -z) ends before its memory shutdown. Facts written with the fact_store tool work."
+    fi
 else
     warn "'hermes' not on PATH — install facts later: hermes plugins install holographic --enable"
 fi
@@ -515,6 +614,23 @@ if [ -f "${CE_SRC}" ]; then
 else
     fail "${CE_SRC} not found"
     exit 1
+fi
+
+# The Icarus hook loads the redaction module by path and looks for it next to
+# the context enhancer (<hermes_home>/scripts/redaction.py). The source is the
+# worker task the Docker image uses too, so the hook and the conversation
+# indexer cannot drift apart. Without it the hook's [sessions] keyword layer
+# returns nothing rather than injecting unredacted text - a warning, not a
+# failed install.
+RED_SRC="${REPO_DIR}/docker/worker/tasks/redaction.py"
+RED_DEST="${HERMES_HOME}/scripts/redaction.py"
+
+if [ -f "${RED_SRC}" ]; then
+    mkdir -p "${HERMES_HOME}/scripts"
+    ln -sf "${RED_SRC}" "${RED_DEST}"
+    ok "redaction.py symlinked to ${RED_DEST}"
+else
+    warn "${RED_SRC} not found — the Icarus hook's [sessions] keyword layer stays off without ${RED_DEST}"
 fi
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -755,37 +871,42 @@ install_cron() {  # <marker name> <schedule> <script and args> <log name> <label
     local marker="# memory-os $1"
     [ -n "${PROFILE_NAME}" ] && marker="${marker} (${PROFILE_NAME})"
     local entry="$2 cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" python3 scripts/$3 >> \"${HERMES_HOME}/logs/$4\" 2>&1"
-    # The marker and the entry under it are replaced on every run: a changed
-    # schedule, a moved repository, an edited entry or a deleted one used to
-    # stay in the crontab for ever behind "already installed". Only a line
-    # that still runs this job's script is dropped - a comment, a blank line
-    # or somebody else's job under the marker is left alone.
-    local current kept="" line drop=0 found=0 same=0
+    # Every copy of this job's marker and every line that runs this job's script
+    # is dropped, wherever it sits, and exactly one marker and one entry are
+    # appended at the end: a changed schedule, a moved repository, an edited
+    # entry, a deleted one and an orphan left by an earlier run all have to
+    # reach the crontab. Only the single line right under the marker used to be
+    # examined, so with somebody else's line there the job's own entry below it
+    # was kept and a second marker and entry were appended on top. A comment or
+    # a blank line is never dropped, even one that names the script, and every
+    # other line keeps its place.
+    local current kept="" line trimmed markers=0 entries=0 same=0
     # The trailing "x" stops command substitution from stripping the tab's
     # final newlines, so blank lines at the end survive as well.
     current="$(crontab -l 2>/dev/null || true; printf x)"
     current="${current%x}"
     if [ -n "${current}" ]; then
         while IFS= read -r line || [ -n "${line}" ]; do
-            if [ "${drop}" -eq 1 ]; then
-                drop=0
-                case "${line}" in
-                    "#"*|"") ;;                    # not an entry
-                    *"$3"*)                         # this job's entry
-                        if [ "${line}" = "${entry}" ]; then same=1; fi
-                        continue ;;
-                    *) ;;                           # somebody else's line
-                esac
-            fi
-            if [ "${line}" = "${marker}" ]; then
-                found=$((found + 1))
-                drop=1
-                continue
-            fi
+            case "${line}" in
+                "${marker}")                        # this job's marker, wherever it sits
+                    markers=$((markers + 1))
+                    continue ;;
+            esac
+            # The first non-blank character decides: a line that starts with
+            # '#' is a comment and a line without one is blank, and neither is
+            # ever dropped - even when it names the script.
+            trimmed="${line#"${line%%[![:blank:]]*}"}"
+            case "${trimmed}" in
+                "#"*|"") ;;                        # a comment or a blank line is kept
+                *"$3"*)                             # a line that runs this job's script
+                    entries=$((entries + 1))
+                    if [ "${line}" = "${entry}" ]; then same=1; fi
+                    continue ;;
+            esac
             kept+="${line}"$'\n'
         done < <(printf '%s' "${current}")
     fi
-    if [ "${found}" -eq 1 ] && [ "${same}" -eq 1 ]; then
+    if [ "${markers}" -eq 1 ] && [ "${entries}" -eq 1 ] && [ "${same}" -eq 1 ]; then
         ok "$5 cron already installed"
         return 0
     fi
@@ -793,7 +914,7 @@ install_cron() {  # <marker name> <schedule> <script and args> <log name> <label
         if [ -n "${kept}" ]; then printf '%s' "${kept}"; fi
         printf '%s\n%s\n' "${marker}" "${entry}"
     } | crontab -
-    if [ "${found}" -eq 0 ]; then
+    if [ "${markers}" -eq 0 ]; then
         ok "$5 cron installed"
     else
         ok "$5 cron updated"
@@ -857,6 +978,28 @@ set_env() {
     return 0
 }
 
+# set_env plus one info line when an existing value is replaced. The embedding
+# settings have to reach an installation that already ran the installer: a
+# re-run with another model changes the Compose env file the worker reads and
+# the relevance thresholds below, and a profile .env that kept the old model
+# made the host-side enhancer embed with the old model while the worker
+# indexed with the new one. A secret is reported without its value.
+set_env_reported() {  # <key> <value> [secret]
+    local key="$1" value="$2" secret="${3:-}" old="" found=0
+    if grep -q "^${key}=" "${ENV_FILE}" 2>/dev/null; then
+        found=1
+        old="$(sed -n "s/^${key}=//p" "${ENV_FILE}" 2>/dev/null | head -1 || true)"
+    fi
+    set_env "${key}" "${value}"
+    if [ "${found}" -eq 1 ] && [ "${old}" != "${value}" ]; then
+        if [ -n "${secret}" ]; then
+            info "${key} changed (value not shown)"
+        else
+            info "${key} changed: ${old} -> ${value}"
+        fi
+    fi
+}
+
 if [ -z "${PROFILE_NAME}" ]; then
     add_env "FABRIC_DIR" "${VAULT_PATH}/fabric"
 else
@@ -874,13 +1017,28 @@ add_env "ICARUS_EXTRACTION_MODEL" "deepseek/deepseek-v4-flash"
 # errored, every query degraded to lexical fallback, and hybrid (BM25) retrieval
 # never ran. The Compose env file keeps the container-facing value; the profile
 # .env gets the host-reachable one.
+#
+# These three keys are replaced in place (set_env_reported), not appended when
+# missing (add_env): a re-run with another model changes the Compose env file
+# the worker reads and the relevance thresholds below, and a profile .env that
+# kept the old model made the host-side enhancer embed with the old model while
+# the worker indexed with the new one. The resolved values come from the
+# environment or from the Compose env file a previous run wrote (see
+# worker_value above), so replacing them here cannot undo a choice made on the
+# command line.
 host_reachable() { printf '%s' "${1//host.docker.internal/127.0.0.1}"; }
-add_env "EMBEDDING_API_BASE" "$(host_reachable "${EMBEDDING_API_BASE}")"
-add_env "EMBEDDING_MODEL" "${EMBEDDING_MODEL}"
-add_env "EMBEDDING_API_KEY" "${EMBEDDING_API_KEY}"
+set_env_reported "EMBEDDING_API_BASE" "$(host_reachable "${EMBEDDING_API_BASE}")"
+set_env_reported "EMBEDDING_MODEL" "${EMBEDDING_MODEL}"
+if [ -n "${EMBEDDING_API_KEY}" ]; then
+    set_env_reported "EMBEDDING_API_KEY" "${EMBEDDING_API_KEY}" secret
+else
+    # A local endpoint needs no key at all: never replace a key the profile
+    # .env already holds with an empty one.
+    add_env "EMBEDDING_API_KEY" "${EMBEDDING_API_KEY}"
+fi
 add_env "EMBEDDING_REQUEST_TIMEOUT" "30"
 add_env "EMBEDDING_REQUEST_RETRIES" "1"
-add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
+set_env_reported "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
 # Relevance thresholds are cosines, and each embedding model has its own
 # scale: a gate that separates related from unrelated text for one model
 # lets everything through, or nothing, for another. Measured with the
@@ -900,12 +1058,23 @@ add_env "EMBEDDING_DIMS" "${EMBEDDING_DIMS}"
 #     gate is 0.61 - above every unrelated hit observed and below every
 #     related one, a thin margin - and the wiki gate 0.45, which keeps the
 #     wiki document's related pairs and drops those two false positives.
+#     The wiki gate was measured again on 12 wiki-like documents with 50
+#     labelled questions (dense cosine, real model): relevant questions score
+#     0.392-0.809 (median 0.548; the top hit is the right document in 23 of
+#     24), unrelated ones 0.218-0.419 (median 0.318) and same-domain but
+#     unanswered ones 0.469-0.621. At 0.45, 19 of 24 relevant questions keep
+#     their document and 0 of 20 unrelated ones let one through; at 0.42 it
+#     would be 21 of 24 and 0 of 20, but only 0.001 above the highest unrelated
+#     score, so the gate stays at 0.45.
 # bge-m3 and nomic-embed-text keep the values measured earlier. The model
 # name is matched in lower case: Ollama tags and OpenRouter ids differ in
 # case, and QWEN3-EMBEDDING:0.6B used to fall into the default branch and
 # get the 0.55 gate of a model nothing was measured for.
 case "${EMBEDDING_MODEL,,}" in
-    *qwen3-embedding*0.6b*) WIKI_THRESHOLD=0.45; SESSION_THRESHOLD=0.61 ;;
+    *qwen3-embedding*0.6b*)
+        WIKI_THRESHOLD=0.45; SESSION_THRESHOLD=0.61
+        warn "The relevance margin of qwen3-embedding:0.6b is thin; bge-m3 or qwen3-embedding:8b separate related from unrelated text with a wider margin"
+        ;;
     *bge-m3*)               WIKI_THRESHOLD=0.42; SESSION_THRESHOLD=0.42 ;;
     *nomic-embed-text*)
         WIKI_THRESHOLD=0.62; SESSION_THRESHOLD=0.62

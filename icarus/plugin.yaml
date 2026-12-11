@@ -2,6 +2,14 @@ name: icarus
 version: 0.3.0
 description: Self-memory and replacement models for Hermes agents. Remember your work. Train your replacement.
 author: esaradev
+# What the plugin needs from the Python environment it runs in. Hermes' plugin
+# manager installs these into every dependency generation it builds, so they
+# survive `hermes plugins enable|disable|update`, `hermes update` and
+# `hermes pm repair` — the store interpreter under ~/.hermes/tools is left
+# untouched on purpose (its recorded digest covers every file).
+python_dependencies:
+  - "requests>=2.31.0"
+  - "fastembed>=0.4.0"
 provides_tools:
   - fabric_recall
   - fabric_write

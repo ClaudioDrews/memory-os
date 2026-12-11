@@ -183,7 +183,9 @@ class CaptureTests(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory(); self.addCleanup(self.temp.cleanup)
         self.home=Path(self.temp.name)
-        for attr,value in [('HERMES_HOME',self.home),('FABRIC_DIR',self.home/'fabric'),('AGENT_NAME','test')]:
+        # _STATE_FILE is resolved at import: without it the creative state of
+        # the real ~/.hermes is bumped by every run of this file (F7).
+        for attr,value in [('HERMES_HOME',self.home),('FABRIC_DIR',self.home/'fabric'),('AGENT_NAME','test'),('_STATE_FILE',self.home/'.icarus-state.json')]:
             p=patch.object(state,attr,value);p.start();self.addCleanup(p.stop)
         p=patch.object(state,'hermes_home',return_value=self.home);p.start();self.addCleanup(p.stop)
         lifecycle._sessions.clear()

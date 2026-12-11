@@ -7,9 +7,10 @@ import logging
 import os
 import re
 import sys
+import unicodedata
 import urllib.request
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import state
@@ -32,6 +33,32 @@ if not _MEMORY_OS_ROOT:
         _MEMORY_OS_ROOT = str(_candidate)
 if _MEMORY_OS_ROOT and _MEMORY_OS_ROOT not in _sys.path:
     _sys.path.insert(0, _MEMORY_OS_ROOT)
+
+logger = logging.getLogger(__name__)
+
+
+def _env_num(name, default, cast):
+    """Read a numeric env var without ever failing the import.
+
+    An unset variable keeps its default in silence; an empty or invalid one
+    keeps the default and says so in one warning. A float also accepts a comma
+    as the decimal separator: the profile .env is written by the installer and
+    edited by hand, and ICARUS_WIKI_SCORE_THRESHOLD=0,45 used to reach float()
+    at import, raise, and take the whole plugin down with no warning to the
+    user. Integers stay strict.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    text = raw.strip()
+    if cast is float:
+        text = text.replace(",", ".")
+    try:
+        return cast(text)
+    except (TypeError, ValueError):
+        logger.warning("icarus: invalid %s=%r — using default %r", name, raw, default)
+        return default
+
 
 # ── LLM extraction key ──
 _OPENROUTER_KEY = (
@@ -56,7 +83,7 @@ _EXTRACTION_MODEL = os.environ.get("ICARUS_EXTRACTION_MODEL", "deepseek/deepseek
 # are charged against this budget: at 1024 the JSON reply is often cut off
 # mid-array (`finish_reason=length`), the parse fails, and capture silently
 # writes nothing.
-_EXTRACTION_MAX_TOKENS = int(os.environ.get("ICARUS_EXTRACTION_MAX_TOKENS", "4096"))
+_EXTRACTION_MAX_TOKENS = _env_num("ICARUS_EXTRACTION_MAX_TOKENS", 4096, int)
 _MEMORY_DEGRADED_WARNING = os.environ.get(
     "ICARUS_MEMORY_DEGRADED_WARNING",
     "⚠️ Semantic Wiki search is temporarily unavailable; this response may use incomplete context.",
@@ -123,11 +150,9 @@ def _resolve_llm_model() -> str:
         return bare
     return model
 
-logger = logging.getLogger(__name__)
-
 # ── Truncation limits (env-configurable) ──
-_RESULT_MAX = int(os.environ.get("ICARUS_RESULT_MAX_CHARS", "500"))
-_TASK_MAX = int(os.environ.get("ICARUS_TASK_MAX_CHARS", "300"))
+_RESULT_MAX = _env_num("ICARUS_RESULT_MAX_CHARS", 500, int)
+_TASK_MAX = _env_num("ICARUS_TASK_MAX_CHARS", 300, int)
 
 # ── System injection detection ──
 _SYSTEM_PREFIXES = (
@@ -218,8 +243,22 @@ def _load_context_enhancer():
     )
 
 
+# Letters and digits in any script. "[a-z0-9]+" split "groenlândia" into
+# "groenl" and "ndia" and "migração" into "migra" and "o": those fragments
+# matched unrelated text, and an accented word in a question matched nothing
+# in the fact index, whose FTS5 tokenizer stores "migracao".
+_WORD_RE = re.compile(r"[^\W_]+")
+
+
+def _fold(text):
+    """Lowercase ``text`` and strip its accents, so "Groenlândia" is "groenlandia"."""
+    normalized = unicodedata.normalize("NFKD", str(text or "").lower())
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
 def _tokenize(text):
-    words = set(re.findall(r"[a-z0-9]+", text.lower()))
+    """Content words of ``text``: whole words in any script, accent-folded."""
+    words = set(_WORD_RE.findall(_fold(text)))
     return words - {"the", "a", "an", "is", "was", "are", "to", "of", "in", "for",
                     "on", "with", "it", "and", "or", "not", "i", "you", "can", "do",
                     "this", "that", "what", "how", "please", "help", "me", "my"}
@@ -235,7 +274,7 @@ def _ordered_tokens(text):
     in the text is the same everywhere.
     """
     content = _tokenize(text)
-    return [w for w in dict.fromkeys(re.findall(r"[a-z0-9]+", text.lower())) if w in content]
+    return [w for w in dict.fromkeys(_WORD_RE.findall(_fold(text))) if w in content]
 
 
 def _extract_theme(text):
@@ -343,7 +382,7 @@ def on_session_start(session_id="", platform="", **kwargs):
 # Cosine a wiki chunk needs to be injected. The scale depends on the embedding
 # model; setup.sh writes a measured value for the configured model, and 0.40
 # is the one measured for the default paid model.
-_WIKI_SCORE_THRESHOLD = float(os.environ.get("ICARUS_WIKI_SCORE_THRESHOLD", "0.40"))
+_WIKI_SCORE_THRESHOLD = _env_num("ICARUS_WIKI_SCORE_THRESHOLD", 0.40, float)
 
 
 def _creative_context():
@@ -612,22 +651,197 @@ def _merge_session_results(semantic, keyword, limit=3):
     return out[:limit]
 
 
+# ── [sessions] keyword layer: tokens, relevance gate, redaction ──────────────
+
+# Function and generic words that are not evidence of relevance. The Fabric
+# retriever's own lists are added to this one (see _session_word_lists): the
+# layer keeps working without them, and "nome"/"informa" are not in them even
+# though a question about a dog recalled two conversations that shared only
+# those two words.
+_SESSION_FALLBACK_WORDS = frozenset(
+    _fold(word)
+    for word in (
+        # Portuguese function words
+        "o os as um uma uns umas de do da dos das em no na nos nas por pelo pela "
+        "pelos pelas para pra com sem sob sobre ao aos e ou mas que se é foi ser "
+        "são era está estão estar ter tem têm há qual quais quem como onde quando "
+        "porque eu você voce ele ela eles elas nós meu minha meus minhas seu sua "
+        "seus suas isso isto esse essa este esta aquele aquela já não nao sim mais "
+        "menos muito também só me te lhe nosso nossa "
+        # Portuguese generic words
+        "nome nomes informa informar informe informação informações dia dias hoje "
+        "ontem amanhã semana ano anos hora tempo vez vezes pessoa pessoas cliente "
+        "clientes coisa coisas caso forma jeito modo parte tipo exemplo dúvida "
+        "pergunta resposta problema solução tarefa trabalho pode podem posso fazer "
+        "faz feito usar usa ver dizer diz saber quer quero precisa preciso bom boa "
+        "melhor novo nova grande pequeno importante atual "
+        # English function and generic words
+        "the a an is was are were be been being have has had do does did will "
+        "would could should may might can to of in for on with at by from as into "
+        "it its this that and or but not no if then than so up out about what which "
+        "who how when where why i me my we our you your day days today week year "
+        "time person people thing things way example question answer problem "
+        "solution task work need want make made use used get know think see say "
+        "tell ask give take keep find good bad best new old first last next right "
+        "wrong"
+    ).split()
+)
+
+# Words that say how to answer, not what is asked ("Responda em uma frase",
+# "Please answer in one sentence"). The Fabric retriever's INSTRUCTION_WORDS
+# are added to this one (see _session_word_lists), so the layer keeps working
+# without it. Without them a question about Greenland recalled a conversation
+# about a database migration because both ended with "Responda em uma frase".
+_SESSION_FALLBACK_INSTRUCTION_WORDS = frozenset(
+    _fold(word)
+    for word in (
+        "responda responder responde explique explicar resuma resumir liste listar "
+        "informe informar diga escreva escrever detalhe detalhes breve curto curta "
+        "longo longa frase frases texto palavras linhas paragrafo simples direto "
+        "rapido favor obrigado obrigada ola oi "
+        "please answer explain summarize summarise list describe write detail details "
+        "brief short long sentence sentences words lines paragraph quick quickly simple "
+        "thanks hello hi"
+    ).split()
+)
+
+# Mirrors the Fabric gate: a query of up to three content words needs one of
+# them in the message body, a longer one needs two.
+_SESSION_MIN_MATCHES_SHORT = 1
+_SESSION_MIN_MATCHES_LONG = 2
+
+_session_words_cache = None
+
+
+def _session_word_lists():
+    """The words the [sessions] layer ignores, and its gate thresholds.
+
+    Reuses the Fabric retriever's lists (STOP_WORDS, COMMON_WORDS,
+    INSTRUCTION_WORDS) and its MIN_MATCHES_* thresholds so the two relevance
+    gates cannot drift apart, and falls back to the built-in lists when the
+    retriever cannot be loaded (an empty Fabric, a missing plugin file).
+    Resolved once per process.
+    """
+    global _session_words_cache
+    if _session_words_cache is not None:
+        return _session_words_cache
+    words = set(_SESSION_FALLBACK_WORDS) | set(_SESSION_FALLBACK_INSTRUCTION_WORDS)
+    short, long_ = _SESSION_MIN_MATCHES_SHORT, _SESSION_MIN_MATCHES_LONG
+    try:
+        retriever = state._load_retriever()
+    except Exception:
+        retriever = None
+    if retriever is not None:
+        for attr in ("STOP_WORDS", "COMMON_WORDS", "INSTRUCTION_WORDS"):
+            for word in getattr(retriever, attr, None) or ():
+                words.add(_fold(word))
+        try:
+            short = int(getattr(retriever, "MIN_MATCHES_SHORT", short))
+            long_ = int(getattr(retriever, "MIN_MATCHES_LONG", long_))
+        except (TypeError, ValueError):
+            short, long_ = _SESSION_MIN_MATCHES_SHORT, _SESSION_MIN_MATCHES_LONG
+    _session_words_cache = (frozenset(words), short, long_)
+    return _session_words_cache
+
+
+def _session_tokens(text):
+    """The [sessions] layer's content tokens of ``text``, in first-appearance order.
+
+    Whole accented words, accent-folded, without function or generic words. The
+    same list builds the FTS query and is the only evidence the gate accepts.
+    First appearance is the same order in every process, so the query does not
+    depend on a hash seed (D12).
+    """
+    words, _short, _long = _session_word_lists()
+    ordered = dict.fromkeys(_WORD_RE.findall(_fold(text)))
+    return [word for word in ordered if word not in words]
+
+
+_REDACTION_MODULE = "icarus_redaction"
+_redaction_warned = False
+
+
+def _load_redaction():
+    """``redact`` from docker/worker/tasks/redaction.py, loaded by path.
+
+    Candidates, in order: ICARUS_REDACTION_PATH, the source checkout
+    (<repo>/docker/worker/tasks/redaction.py) and <hermes_home>/scripts/redaction.py
+    (the installer symlinks it there). The module is cached in sys.modules, so a
+    later call costs nothing. Returns None when none of them provides ``redact``.
+    """
+    cached = sys.modules.get(_REDACTION_MODULE)
+    if cached is not None:
+        return getattr(cached, "redact", None)
+    candidates = []
+    configured = os.environ.get("ICARUS_REDACTION_PATH", "").strip()
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    candidates.append(
+        Path(__file__).resolve().parents[1] / "docker" / "worker" / "tasks" / "redaction.py"
+    )
+    home = getattr(state, "hermes_home", None)
+    try:
+        hermes_home = home() if callable(home) else None
+    except Exception:
+        hermes_home = None
+    if hermes_home:
+        candidates.append(Path(hermes_home) / "scripts" / "redaction.py")
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location(_REDACTION_MODULE, candidate)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[_REDACTION_MODULE] = module
+        try:
+            spec.loader.exec_module(module)
+        except Exception:
+            sys.modules.pop(_REDACTION_MODULE, None)
+            continue
+        redact = getattr(module, "redact", None)
+        if callable(redact):
+            return redact
+        sys.modules.pop(_REDACTION_MODULE, None)
+    return None
+
+
 def _search_sessions(query, current_session_id="", top_k=2):
     """FTS5 search over prior session messages in state.db.
 
-    Returns list of {session_id, title, when, snippet}, excluding the
-    current session. Fail-open: returns [] on any error.
+    Returns list of {session_id, title, when, snippet}, excluding the current
+    session. Fail-open: returns [] on any error. Three rules of this layer: a
+    candidate row is kept only when the query's own content words are in the
+    message body (a title-only match is not evidence), ``when`` is UTC like the
+    semantic layer's, and title and snippet are redacted before they leave.
     """
+    global _redaction_warned
     import sqlite3
+    redact = _load_redaction()
+    if redact is None:
+        # Fail closed for this layer only, and say so once per process: a pasted
+        # key must never reach the prompt through [sessions].
+        if not _redaction_warned:
+            _redaction_warned = True
+            logger.warning(
+                "icarus: redaction module not found (ICARUS_REDACTION_PATH, "
+                "docker/worker/tasks/redaction.py, <hermes_home>/scripts/redaction.py) "
+                "— the [sessions] keyword layer returns nothing instead of injecting "
+                "unredacted text",
+            )
+        return []
     db = _resolve_state_db()
     if not db:
         return []
 
-    # Build an FTS5 OR-query from meaningful tokens (avoids AND over-filtering)
-    toks = [t for t in _ordered_tokens(query) if len(t) >= 4][:8]
+    # FTS5 OR-query over the query's own content words (avoids AND over-filtering)
+    toks = [t for t in _session_tokens(query) if len(t) >= 4][:8]
     if not toks:
         return []
     fts_query = " OR ".join(toks)
+    _words, min_short, min_long = _session_word_lists()
+    needed = min_short if len(toks) <= 3 else min_long
+    wanted = set(toks)
 
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
@@ -637,11 +851,15 @@ def _search_sessions(query, current_session_id="", top_k=2):
         # NOTE: snippet() cannot be combined with GROUP BY in the same SELECT
         # (FTS5 raises "unable to use function snippet in the requested
         # context"). Fetch top-ranked rows and dedup by session in Python.
+        # The window is wider than top_k because the gate below rejects rows:
+        # a relevant row must still be examined when single-word matches rank
+        # above it.
         rows = cur.execute(
             f"""
             SELECT m.session_id AS session_id,
                    s.title       AS title,
                    s.started_at  AS started_at,
+                   m.content     AS body,
                    snippet(messages_fts, 0, '', '', '…', 12) AS snip
             FROM messages_fts
             JOIN messages m ON m.id = messages_fts.rowid
@@ -651,7 +869,7 @@ def _search_sessions(query, current_session_id="", top_k=2):
               AND m.role IN ('user','assistant')
               {in_view}
             ORDER BY rank
-            LIMIT 20
+            LIMIT 60
             """,
             (fts_query, current_session_id),
         ).fetchall()
@@ -663,23 +881,32 @@ def _search_sessions(query, current_session_id="", top_k=2):
     out = []
     seen = set()
     for r in rows:
+        # Evidence is in the message body: a row whose only match is the
+        # session title recalls nothing. The count is over the query's own
+        # content words, so nothing here depends on how many other sessions
+        # or rows the database holds.
+        body = set(_WORD_RE.findall(_fold(r["body"] or "")))
+        if len(wanted & body) < needed:
+            continue
         sid = r["session_id"]
         if sid in seen:
             continue
         seen.add(sid)
-        # started_at is a Unix timestamp (float); format to a readable date.
+        # started_at is a Unix timestamp (float); render it in UTC, the format
+        # the semantic layer derives from the ISO UTC payload timestamp.
         when = ""
         sa = r["started_at"]
         if sa:
             try:
-                when = datetime.fromtimestamp(float(sa)).strftime("%Y-%m-%d %H:%M")
+                when = datetime.fromtimestamp(float(sa), tz=timezone.utc).strftime(
+                    "%Y-%m-%d %H:%M")
             except (ValueError, TypeError, OSError):
                 when = str(sa)[:16]
         out.append({
             "session_id": sid,
-            "title": r["title"],
+            "title": redact(str(r["title"] or "")),
             "when": when,
-            "snippet": (r["snip"] or "").replace("\n", " "),
+            "snippet": redact(str(r["snip"] or "").replace("\n", " ")),
         })
         if len(out) >= top_k:
             break
@@ -690,13 +917,19 @@ def _search_sessions(query, current_session_id="", top_k=2):
 
 # Facts rated unhelpful lose trust (fact_feedback); below the provider's own
 # default min_trust_threshold they are not injected.
-_FACT_MIN_TRUST = float(os.environ.get("ICARUS_FACT_MIN_TRUST", "0.3"))
+_FACT_MIN_TRUST = _env_num("ICARUS_FACT_MIN_TRUST", 0.3, float)
 
 
 def _search_facts(query, top_k=3):
     """FTS5 search over durable facts in memory_store.db.
 
     Returns list of fact content strings. Fail-open: returns [] on error.
+    Two rules, the ones the [sessions] layer follows: the FTS query is built
+    from the query's own content words (function, generic and instruction
+    words are not evidence), and a fact is injected only when enough of those
+    words are in its content or tags. Without them a request to note a staging
+    password recalled the PostgreSQL migration fact ("para", and "banco" in its
+    tags) and a question about the team dog recalled the Farol fact ("chama").
     """
     import sqlite3
     db = Path.home() / ".hermes" / "memory_store.db"
@@ -706,33 +939,65 @@ def _search_facts(query, top_k=3):
     if not db.exists():
         return []
 
-    toks = [t for t in _ordered_tokens(query) if len(t) >= 4][:8]
+    words, min_short, min_long = _session_word_lists()
+    toks = [t for t in _ordered_tokens(query) if len(t) >= 4 and t not in words][:8]
     if not toks:
         return []
     fts_query = " OR ".join(toks)
+    needed = min_short if len(toks) <= 3 else min_long
+    wanted = set(toks)
 
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
         cur = con.cursor()
-        rows = cur.execute(
-            """
-            SELECT f.content AS content, f.trust_score AS trust
-            FROM facts_fts
-            JOIN facts f ON f.fact_id = facts_fts.rowid
-            WHERE facts_fts MATCH ?
-              AND COALESCE(f.trust_score, 0.5) >= ?
-            ORDER BY rank
-            LIMIT ?
-            """,
-            (fts_query, _FACT_MIN_TRUST, top_k),
-        ).fetchall()
+        # The window is wider than top_k: the gate below rejects rows, and a
+        # relevant fact must still be examined when weaker matches rank above.
+        params = (fts_query, _FACT_MIN_TRUST, max(top_k * 8, 24))
+        try:
+            rows = cur.execute(
+                """
+                SELECT f.content AS content, f.tags AS tags, f.trust_score AS trust
+                FROM facts_fts
+                JOIN facts f ON f.fact_id = facts_fts.rowid
+                WHERE facts_fts MATCH ?
+                  AND COALESCE(f.trust_score, 0.5) >= ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # A facts table without a tags column: the gate then looks at the
+            # content alone instead of dropping the layer.
+            rows = cur.execute(
+                """
+                SELECT f.content AS content, f.trust_score AS trust
+                FROM facts_fts
+                JOIN facts f ON f.fact_id = facts_fts.rowid
+                WHERE facts_fts MATCH ?
+                  AND COALESCE(f.trust_score, 0.5) >= ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
         con.close()
     except Exception as e:
         logger.warning("icarus: fact recall failed — %s", e, exc_info=True)
         return []
 
-    return [r["content"][:200] for r in rows if r["content"]]
+    out = []
+    for r in rows:
+        tags = r["tags"] if "tags" in r.keys() else ""
+        body = set(_WORD_RE.findall(_fold(f"{r['content'] or ''} {tags or ''}")))
+        if len(wanted & body) < needed:
+            continue
+        if r["content"]:
+            out.append(r["content"][:200])
+        if len(out) >= top_k:
+            break
+    return out
 
 
 # ── Prompt injection sanitization ────────────────────────────
@@ -813,16 +1078,7 @@ def _sanitize_context_text(text: str, max_len: int = 600) -> str:
 # of raising at import time. Without this, a bad ICARUS_COLLAPSE_BUDGET would
 # crash the entire hooks module on import — defeating the fail-open contract
 # that only protects _apply_collapse. (tri-brain Codex BLOCKING, 2026-06-04)
-def _env_num(name, default, cast):
-    """Parse a numeric env var, falling back to ``default`` on any error."""
-    raw = os.environ.get(name)
-    if raw is None or raw.strip() == "":
-        return default
-    try:
-        return cast(raw)
-    except (TypeError, ValueError):
-        logger.warning("icarus: invalid %s=%r — using default %r", name, raw, default)
-        return default
+# _env_num is defined near the top of the module, above its first use.
 
 
 _COLLAPSE_ON = os.environ.get("ICARUS_COLLAPSE", "1").strip().lower() not in (
@@ -1232,6 +1488,16 @@ def post_llm_call(session_id="", user_message="", assistant_response="", platfor
         })
 
     # creative tracking (uses broader _THEME_RE, doesn't write entries)
+    _track_creative(assistant_response)
+
+
+def _track_creative(assistant_response: str) -> None:
+    """Fold one assistant answer into the creative state (themes, learnings, questions).
+
+    Split out of post_llm_call so the session-isolated lifecycle can run the same
+    tracking without post_llm_call's global side effects (state.exchanges,
+    state.pending_events), which only hooks.on_session_end consumes.
+    """
     creative = state.load_creative()
     changed = False
 
@@ -1333,6 +1599,8 @@ def _llm_extract_entries(transcript):
         "You are a session archivist for an AI agent. Analyze this agent session "
         "transcript and extract ONLY significant entries worth preserving in a "
         "cross-agent knowledge base. Skip trivial sessions, greetings, and routine chatter.\n\n"
+        "Do not extract statements that only repeat context already supplied to the agent "
+        "during the session.\n\n"
         "For each significant entry, provide:\n"
         "- type: \"decision\" (technical decision with rationale), "
         "\"resolution\" (bug fix or problem solved), "

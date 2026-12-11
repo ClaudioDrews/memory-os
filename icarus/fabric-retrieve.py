@@ -213,6 +213,34 @@ STOP_WORDS |= {
     "mais", "menos", "muito", "também", "só", "me", "te", "lhe", "nosso", "nossa",
 }
 
+# Contractions of a preposition with an article or pronoun ("neste", "dessa",
+# "daquele"), the remaining object pronouns, and the adverbs and discourse
+# markers an answer is full of ("apenas", "portanto", "ainda"). They used to
+# count as matches: a request to note a staging password recalled the
+# PostgreSQL migration note because both say "banco" and "apenas", and the
+# backup note because both say "ambiente" and "apenas".
+STOP_WORDS |= {
+    "mim", "ti", "si", "conosco", "comigo", "contigo", "lhes", "dele", "dela",
+    "deles", "delas",
+    "neste", "nesta", "nestes", "nestas", "nesse", "nessa", "nesses", "nessas",
+    "deste", "desta", "destes", "destas", "desse", "dessa", "desses", "dessas",
+    "daquele", "daquela", "daqueles", "daquelas", "naquele", "naquela",
+    "naqueles", "naquelas", "num", "numa", "nuns", "numas", "dum", "duma",
+    "nisto", "nisso", "disto", "disso",
+    "apenas", "somente", "ainda", "então", "entao", "assim", "aqui", "ali", "lá",
+    "la", "agora", "sempre", "nunca", "talvez", "certamente", "provavelmente",
+    "basicamente", "realmente", "atualmente", "anteriormente", "posteriormente",
+    "inicialmente", "finalmente", "portanto", "entretanto", "contudo", "porém",
+    "porem", "logo", "ademais", "outrossim", "inclusive", "sobretudo",
+    "principalmente", "obviamente", "claramente", "possivelmente",
+    "eventualmente", "antigamente",
+    "only", "just", "also", "still", "now", "here", "there", "always", "never",
+    "maybe", "perhaps", "therefore", "however", "thus", "hence", "moreover",
+    "furthermore", "already", "currently", "previously", "initially", "finally",
+    "really", "basically", "actually", "certainly", "probably", "possibly",
+    "usually", "often", "sometimes",
+}
+
 # Frequent general words. They appear in questions about anything ("em 30 dias
 # uteis", "o cliente pode comprar") and say nothing about what an entry is
 # about, so a match on one of them is not evidence for the gate. Accented and
@@ -261,6 +289,13 @@ COMMON_WORDS = {
     "diferente", "fácil", "facil", "difícil", "dificil", "importante",
     "necessário", "necessario", "possível", "possivel", "atual",
 }
+# Naming and reporting words: "se chama", "o nome", "a informação" say nothing
+# about what an entry is about, and the [sessions] layer already ignores them.
+COMMON_WORDS |= {
+    "chama", "chamar", "chame", "chamou", "nome", "nomes", "nomear",
+    "informa", "informação", "informacoes", "informações", "informacao",
+    "name", "names", "called", "information",
+}
 COMMON_WORDS |= {
     # time and quantity
     "day", "days", "today", "yesterday", "tomorrow", "week", "weeks", "month",
@@ -288,11 +323,30 @@ COMMON_WORDS |= {
     "easy", "hard", "important", "possible", "current",
 }
 
+# Words that say how to answer, not what is asked ("Responda em uma frase",
+# "Please answer in one sentence"). They travel with the question and an entry
+# that quotes the request back carries them too, so a match on one of them is
+# not evidence either. Tight set: instruction and format words only, no
+# content nouns. tokenize() compares words as written, so accented spellings
+# are listed as they are written.
+INSTRUCTION_WORDS = {
+    "responda", "responder", "responde", "explique", "explicar", "resuma",
+    "resumir", "liste", "listar", "informe", "informar", "diga", "escreva",
+    "escrever", "detalhe", "detalhes", "breve", "curto", "curta", "longo",
+    "longa", "frase", "frases", "texto", "palavras", "linhas", "parágrafo",
+    "simples", "direto", "rápido", "favor", "obrigado", "obrigada", "olá", "oi",
+    "please", "answer", "explain", "summarize", "summarise", "list", "describe",
+    "write", "detail", "details", "brief", "short", "long", "sentence",
+    "sentences", "words", "lines", "paragraph", "quick", "quickly", "simple",
+    "thanks", "hello", "hi",
+}
+
 # Relevance gate: an entry is returned only when the query's own words appear
 # in it (text, summary or tags), and enough of them are evidence. A common
-# word (COMMON_WORDS) or a word most entries share (see _shared_tokens) is
-# not evidence. Recency, agent, type and project bonuses rank relevant
-# entries; they no longer make an unrelated entry relevant.
+# word (COMMON_WORDS), an instruction word (INSTRUCTION_WORDS) or a word most
+# entries share (see _shared_tokens) is not evidence. Recency, agent, type and
+# project bonuses rank relevant entries; they no longer make an unrelated
+# entry relevant.
 MIN_MATCHES_SHORT = 1   # queries with up to 3 content words
 MIN_MATCHES_LONG = 2    # longer queries
 
@@ -331,26 +385,31 @@ def _shared_tokens(entries):
     """Words that most entries of the fabric contain.
 
     A word every entry has ("servidor" in a fabric about servers) cannot say
-    which entry answers the query, so a match on it is not evidence. With a
-    single entry there is nothing to tell apart, so nothing is shared.
+    which entry answers the query, so a match on it is not evidence. A word is
+    shared when it appears in at least two entries and in at least three
+    quarters of them (count * 4 >= len(entries) * 3). The old strict majority
+    (count * 2 > len(entries)) flipped on a single added entry: "dados" in two
+    of three entries was shared, in two of four it was not. With a single
+    entry there is nothing to tell apart, so nothing is shared.
     """
     counts = {}
     for entry in entries:
         for token in _entry_tokens(entry):
             counts[token] = counts.get(token, 0) + 1
-    return {token for token, count in counts.items() if count > 1 and count * 2 > len(entries)}
+    return {token for token, count in counts.items() if count >= 2 and count * 4 >= len(entries) * 3}
 
 
 def is_relevant(entry, query_tokens, shared_tokens=None):
     """True when enough of the query's words are evidence for this entry.
 
     ``shared_tokens`` are the words most entries of the fabric contain (see
-    ``_shared_tokens``); they are not evidence either.
+    ``_shared_tokens``); they are not evidence either, and neither are the
+    common and instruction words.
     """
     if not query_tokens:
         return False
     needed = MIN_MATCHES_SHORT if len(query_tokens) <= 3 else MIN_MATCHES_LONG
-    matched = (query_tokens & _entry_tokens(entry)) - COMMON_WORDS
+    matched = (query_tokens & _entry_tokens(entry)) - COMMON_WORDS - INSTRUCTION_WORDS
     if shared_tokens:
         matched -= shared_tokens
     return len(matched) >= needed

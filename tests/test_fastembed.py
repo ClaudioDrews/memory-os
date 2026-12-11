@@ -1,9 +1,11 @@
-"""Offline tests: the sparse (BM25) child and a missing fastembed (v0.4.0, D6).
+"""Offline tests: the sparse (BM25) child and a missing fastembed (v0.4.0, D6, F5).
 
 The hybrid half of retrieval runs in a child interpreter. Its site-packages
 used to be guessed as ../lib/python3.12/site-packages, a directory that exists
 for no other Python version, and a missing fastembed only left a bare traceback
-line on stderr: every query fell back to dense-only in silence.
+line on stderr: every query fell back to dense-only in silence. Under Hermes
+v1.0 the parent imports from the environment committed for the install, not
+from sys.executable, so the child has to run there too.
 """
 import contextlib
 import io
@@ -11,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import sysconfig
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -62,6 +65,71 @@ class SitePackagesTests(unittest.TestCase):
     def test_no_hard_coded_site_packages_path_remains(self):
         source = (ROOT / 'scripts' / 'context_enhancer.py').read_text()
         self.assertNotIn('os.path.join(os.path.dirname(sys.executable)', source)
+
+
+class ActivatedEnvironmentTests(unittest.TestCase):
+    """F5: the sparse child runs in the environment the parent imports from."""
+
+    def venv(self, root, *, cfg=True, python='python3'):
+        root = Path(root)
+        site = root / 'lib' / 'python3.14' / 'site-packages'
+        site.mkdir(parents=True)
+        if cfg:
+            (root / 'pyvenv.cfg').write_text('home = /opt/hermes\n')
+        if python:
+            binary = root / 'bin' / python
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text('#!/bin/sh\n')
+            binary.chmod(0o755)
+        return site
+
+    def test_activated_venv_interpreter_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = self.venv(tmp)
+            with patch.object(sys, 'path', [str(site), '/usr/lib/python3.14']):
+                self.assertEqual(ce._activated_venv_python(), str(Path(tmp) / 'bin' / 'python3'))
+
+    def test_first_qualifying_environment_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.venv(Path(tmp) / 'first')
+            second = self.venv(Path(tmp) / 'second')
+            with patch.object(sys, 'path', [str(first), str(second)]):
+                self.assertEqual(ce._activated_venv_python(), str(Path(tmp) / 'first' / 'bin' / 'python3'))
+
+    def test_system_site_packages_do_not_qualify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = self.venv(tmp, cfg=False)
+            with patch.object(sys, 'path', [str(site)]):
+                self.assertEqual(ce._activated_venv_python(), '')
+
+    def test_environment_without_an_interpreter_does_not_qualify(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = self.venv(tmp, python=None)
+            with patch.object(sys, 'path', [str(site)]):
+                self.assertEqual(ce._activated_venv_python(), '')
+
+    def test_python_is_the_fallback_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = self.venv(tmp, python='python')
+            with patch.object(sys, 'path', [str(site)]):
+                self.assertEqual(ce._activated_venv_python(), str(Path(tmp) / 'bin' / 'python'))
+
+    def test_non_string_path_entries_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = self.venv(tmp)
+            with patch.object(sys, 'path', [None, 42, str(site)]):
+                self.assertEqual(ce._activated_venv_python(), str(Path(tmp) / 'bin' / 'python3'))
+
+    def test_default_order_is_override_then_environment_then_self(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = self.venv(tmp)
+            with patch.object(sys, 'path', [str(site)]):
+                with patch.object(ce, 'FASTEMBED_VENV', '/explicit/python'):
+                    self.assertEqual(ce._default_fastembed_python(), '/explicit/python')
+                with patch.object(ce, 'FASTEMBED_VENV', ''):
+                    self.assertEqual(ce._default_fastembed_python(), str(Path(tmp) / 'bin' / 'python3'))
+                    with patch.object(sys, 'path', []):
+                        self.assertEqual(ce._default_fastembed_python(), sys.executable)
 
 
 class SparseErrorTests(unittest.TestCase):

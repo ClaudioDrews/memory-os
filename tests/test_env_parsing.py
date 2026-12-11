@@ -2,7 +2,9 @@
 
 An empty value in the profile .env (SESSION_SCORE_THRESHOLD=) reached float()
 at import and raised ValueError, so the hook injected semantic_search_failed
-and lost semantic session search for the turn.
+and lost semantic session search for the turn. A comma is the decimal
+separator of a hand-edited .env, so a float reads 0,45 as 0.45; an integer
+stays strict and falls back.
 """
 import contextlib
 import importlib
@@ -65,9 +67,20 @@ class NumericEnvTests(unittest.TestCase):
 
     def test_an_invalid_value_keeps_the_default_and_warns_once(self):
         for name, (attr, default) in NUMBERS.items():
-            for raw in ("abc", "0,4"):
+            for raw in ("abc", "1.2.3"):
                 with self.subTest(name=name, raw=raw):
                     values, err = self.load(**{name: raw})
+                    self.assertEqual(values[attr], default)
+                    self.assertEqual(warnings_for(err, name), 1)
+
+    def test_a_comma_is_a_decimal_separator_for_floats_only(self):
+        for name, (attr, default) in NUMBERS.items():
+            with self.subTest(name=name):
+                values, err = self.load(**{name: "0,4"})
+                if isinstance(default, float):
+                    self.assertEqual(values[attr], 0.4)
+                    self.assertEqual(warnings_for(err, name), 0)
+                else:
                     self.assertEqual(values[attr], default)
                     self.assertEqual(warnings_for(err, name), 1)
 

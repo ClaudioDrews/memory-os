@@ -63,13 +63,18 @@ def _env_number(name: str, default, cast):
     value (SESSION_SCORE_THRESHOLD=) reached float() at import, raised
     ValueError and took semantic session search down with it. An unset
     variable keeps its default in silence; an empty or invalid one keeps the
-    default and says so in one line.
+    default and says so in one line. A float also accepts a comma as the
+    decimal separator, the way a hand-edited profile .env writes it
+    (SESSION_SCORE_THRESHOLD=0,45); integers stay strict.
     """
     raw = os.environ.get(name)
     if raw is None:
         return default
+    text = raw.strip()
+    if cast is float:
+        text = text.replace(",", ".")
     try:
-        return cast(raw)
+        return cast(text)
     except (TypeError, ValueError):
         print(f"[CE-WARNING] {name}={raw!r} is not a valid number; using the default {default}", file=sys.stderr)
         return default
@@ -107,8 +112,48 @@ SPARSE_QUERY_ENABLED = os.environ.get(
     "ICARUS_SPARSE_QUERY_ENABLED", "1"
 ).strip().lower() not in ("0", "false", "no", "off")
 
-# Default: use current Python if venv not configured
-_FASTEMBED_PYTHON = FASTEMBED_VENV if FASTEMBED_VENV else sys.executable
+_VENV_SITE_RE = re.compile(r"^(?P<root>.+)/lib/python\d+(?:\.\d+)*/site-packages/?$")
+
+
+def _activated_venv_python() -> str:
+    """Return the interpreter of the virtualenv this process imports from.
+
+    Hermes v1.0 runs every process on the plugin manager's own interpreter and
+    swaps its site-packages for the environment committed for the install
+    (`pm.environments.activate_dependencies`), so `sys.executable` is not
+    the interpreter that owns the packages on `sys.path`. A sparse child
+    started with `sys.executable` therefore imports from the plugin manager's
+    own directory - where fastembed must never be installed, because the
+    manager checksums that tree - and the keyword half of retrieval stayed off
+    even when the parent could import fastembed.
+
+    Only a real virtualenv qualifies: `<root>/pyvenv.cfg` and an executable
+    `<root>/bin/python3` (`python` as a fallback). Anything else - a system
+    site-packages, a plain directory on PYTHONPATH - returns "".
+    """
+    for entry in sys.path:
+        if not isinstance(entry, str):
+            continue
+        match = _VENV_SITE_RE.match(entry)
+        if not match:
+            continue
+        root = match.group("root")
+        if not os.path.isfile(os.path.join(root, "pyvenv.cfg")):
+            continue
+        for name in ("python3", "python"):
+            candidate = os.path.join(root, "bin", name)
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                return candidate
+    return ""
+
+
+def _default_fastembed_python() -> str:
+    """Interpreter for the sparse child: explicit override, activated venv, self."""
+    return FASTEMBED_VENV or _activated_venv_python() or sys.executable
+
+
+# Default: the environment this process actually imports from (F5).
+_FASTEMBED_PYTHON = _default_fastembed_python()
 # An explicit FASTEMBED_SITEPKGS wins; otherwise it is resolved from the child
 # interpreter itself, on first use (see _fastembed_sitepkgs). The old default,
 # <bindir>/../lib/python3.12/site-packages, named a directory that exists for

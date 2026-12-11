@@ -189,7 +189,8 @@ class ReadmeV040Tests(unittest.TestCase):
         tested = section[section.index('**How it was tested.**'):
                          section.index('**Known limits.**')]
         self.assertIn('the decay scanner run the way cron runs it', tested)
-        self.assertIn('not re-run on a VM', tested)
+        self.assertNotIn('not re-run on a VM', tested)
+        self.assertIn('were re-run on a second VM', tested)
         documented = re.search(r': (\d+) unittest cases under `tests/`', tested)
         self.assertIsNotNone(documented, tested)
         self.assertEqual(int(documented.group(1)), count_tests(),
@@ -200,7 +201,8 @@ class ReadmeV040Tests(unittest.TestCase):
         self.assertNotIn('keeps existing thresholds when you switch models', section)
         self.assertNotIn('A short first message such as a greeting', section)
         self.assertIn('a thin margin', section)
-        self.assertIn('Automatic fact extraction (`auto_extract`) was not measured.', section)
+        self.assertNotIn('Automatic fact extraction (`auto_extract`) was not measured.', section)
+        self.assertIn('Automatic fact extraction (`auto_extract`) stored no fact', section)
 
 
 class ReadmeFlowTests(unittest.TestCase):
