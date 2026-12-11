@@ -38,8 +38,10 @@ with open(SETUP_SH) as f:
 
 PROVIDER_BLOCK = extract(SCRIPT, "# ── Embedding / LLM provider", "# Generate random Redis password")
 UV_BLOCK = extract(SCRIPT, "newest() {", "install_requirements() {")
-HERMES_PY_BLOCK = extract(SCRIPT, 'HERMES_PY="${HERMES_HOME}/hermes-agent/venv/bin/python"',
-                          'if [ -x "${HERMES_PY}" ]; then')
+# F5 named the agent root (HERMES_AGENT_ROOT) and added the committed-generation
+# lookup right after the detection; the block ends where that lookup starts.
+HERMES_PY_BLOCK = extract(SCRIPT, 'HERMES_AGENT_ROOT="${HERMES_HOME}/hermes-agent"',
+                          '# committed_venv() answers with the environment Hermes selects at boot.')
 
 PRELUDE = """
 set -euo pipefail
