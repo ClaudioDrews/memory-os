@@ -254,6 +254,9 @@ EMBEDDING_DIMS=4096
 # ICARUS_API_KEY_ENV=OLLAMA_PLACEHOLDER_KEY
 # ICARUS_EXTRACTION_MODEL=qwen2.5:7b-instruct
 # OLLAMA_PLACEHOLDER_KEY=ollama-local
+# A custom ICARUS_ENDPOINT keeps ICARUS_EXTRACTION_MODEL verbatim, including
+# provider/model slugs (Together, LiteLLM, Hugging Face, and similar). Only
+# the automatic DeepSeek fallback strips a leading provider/ prefix.
 
 # Optional — Embedding backend (defaults to OpenRouter)
 # EMBEDDING_API_BASE=https://openrouter.ai/api/v1
