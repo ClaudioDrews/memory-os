@@ -240,7 +240,7 @@ def _rotate_telemetry_if_needed() -> None:
             rotated = TELEMETRY_LOG + ".1"
             if os.path.exists(rotated):
                 os.remove(rotated)
-            os.rename(TELEMETRY_LOG, rotated)
+            os.replace(TELEMETRY_LOG, rotated)
     except Exception as e:
         print(f"[TELEMETRY-WARNING] Rotation failed: {e}", file=sys.stderr)
 
