@@ -146,7 +146,7 @@ class ExtractionTests(unittest.TestCase):
     def _call(self,body,logs):
         class Resp:
             def read(self_inner): return json.dumps(body).encode()
-        with patch.object(hooks.urllib.request,'urlopen',return_value=Resp()),\
+        with patch.object(hooks,'_open_llm_request',return_value=Resp()),\
              patch.object(hooks,'_resolve_llm_api_key',return_value='test-key'),\
              self.assertLogs('icarus.hooks',level='WARNING') as captured:
             result=hooks._llm_extract_entries('User:\nrequest\nAssistant:\nanswer')

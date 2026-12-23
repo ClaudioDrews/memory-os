@@ -10,6 +10,7 @@ import sys
 import unicodedata
 import urllib.request
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -139,16 +140,58 @@ def _resolve_llm_headers(api_key: str) -> dict:
 def _resolve_llm_model() -> str:
     """Return the model name compatible with the resolved endpoint.
 
-    OpenRouter uses ``provider/model`` slugs (e.g. ``deepseek/deepseek-v4-flash``).
-    Direct API endpoints (DeepSeek, custom) use bare model names.
+    ``ICARUS_ENDPOINT`` is provider-agnostic: the configured
+    ``ICARUS_EXTRACTION_MODEL`` is sent verbatim, including ``provider/model``
+    and ``org/model`` slugs used by OpenAI-compatible gateways.
+    OpenRouter also keeps those slugs.
+    Only the automatic direct DeepSeek fallback (``api.deepseek.com``) strips
+    a leading ``provider/`` prefix, so a leftover default of
+    ``deepseek/deepseek-v4-flash`` still reaches the DeepSeek API.
     """
     model = _EXTRACTION_MODEL
+    if _ICARUS_ENDPOINT:
+        return model
     endpoint = _resolve_llm_endpoint()
-    if "openrouter.ai" not in endpoint and "/" in model:
-        # Strip the provider prefix for direct API calls
+    host = (urllib.parse.urlsplit(endpoint).hostname or "").lower()
+    if host == "api.deepseek.com" and "/" in model:
+        # Direct DeepSeek expects a bare model name.
         _, bare = model.split("/", 1)
         return bare
     return model
+
+
+class _SameHostRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow same-host redirects; refuse any hop to a different hostname.
+
+    ``urllib`` copies request headers, including ``Authorization``, onto the
+    redirected request. Blocking cross-host redirects keeps the extraction
+    API key from being forwarded to another host.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urllib.parse.urljoin(req.full_url, newurl)
+        old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+        new_host = (urllib.parse.urlsplit(target).hostname or "").lower()
+        if old_host != new_host:
+            logger.warning(
+                "icarus: blocked cross-host redirect from %s to %s",
+                old_host or "(unknown)", new_host or "(unknown)",
+            )
+            raise urllib.error.HTTPError(
+                req.full_url, code,
+                "icarus: blocked cross-host redirect",
+                headers, fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_LLM_OPENER = urllib.request.build_opener(_SameHostRedirectHandler)
+
+
+def _open_llm_request(req, timeout=45):
+    """Open an LLM extraction request without following cross-host redirects."""
+    return _LLM_OPENER.open(req, timeout=timeout)
+
 
 # ── Truncation limits (env-configurable) ──
 _RESULT_MAX = _env_num("ICARUS_RESULT_MAX_CHARS", 500, int)
@@ -1634,7 +1677,7 @@ def _llm_extract_entries(transcript):
             data=payload,
             headers=_resolve_llm_headers(api_key)
         )
-        resp = urllib.request.urlopen(req, timeout=45)
+        resp = _open_llm_request(req, timeout=45)
         body = json.loads(resp.read().decode("utf-8"))
         choice = body["choices"][0]
         raw = choice["message"]["content"]
