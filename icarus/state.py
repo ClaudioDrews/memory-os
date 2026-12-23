@@ -494,7 +494,7 @@ def _write_entry_unlocked(entry_type, content, summary, tier="hot", tags="", pla
     content_str = "\n".join(lines)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(content_str, "utf-8")
-    tmp.rename(path)
+    os.replace(tmp, path)
     logger.info("icarus: wrote %s", filename)
 
     # opt-in obsidian formatting
@@ -1096,7 +1096,7 @@ def switch_model(model_id, min_eval_score=0.7):
     # atomic write
     tmp = env_file.with_suffix(".tmp")
     tmp.write_text("\n".join(filtered), "utf-8")
-    tmp.rename(env_file)
+    os.replace(tmp, env_file)
 
     # update registry
     for m in registry["models"]:
@@ -1352,4 +1352,4 @@ def write_memory_file(s):
     content_str = "\n".join(lines)
     tmp_path = mem_path.with_suffix(".tmp")
     tmp_path.write_text(content_str, "utf-8")
-    tmp_path.rename(mem_path)
+    os.replace(tmp_path, mem_path)
