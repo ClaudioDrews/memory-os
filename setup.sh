@@ -8,7 +8,7 @@
 #   curl -sSL https://raw.githubusercontent.com/ClaudioDrews/memory-os/main/setup.sh | bash
 #
 # Or, if you already cloned the repo:
-#   bash setup.sh
+#   bash setup.sh [--profile <name>] [--install-type local|docker] [--hermes-container <name>]
 #
 # What this script does:
 #   1. Checks prerequisites (Docker, Python, Hermes)
@@ -72,6 +72,8 @@ if [ ! -f "${REPO_DIR}/docker/docker-compose.yml" ]; then REPO_DIR="${HOME}/memo
 # (<root>/profiles/<name>), so its memory (fabric, state.db, logs) stays
 # isolated from other profiles.
 PROFILE_NAME=""
+INSTALL_TYPE="${HERMES_INSTALL_TYPE:-local}"
+HERMES_CONTAINER="${HERMES_CONTAINER:-}"
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --profile)
@@ -81,9 +83,45 @@ while [ "$#" -gt 0 ]; do
             PROFILE_NAME="${1#--profile=}"
             if [ -z "$PROFILE_NAME" ]; then fail "--profile requires a name"; exit 1; fi
             shift ;;
+        --install-type)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then fail "--install-type requires 'local' or 'docker'"; exit 1; fi
+            INSTALL_TYPE="$2"; shift 2 ;;
+        --install-type=*)
+            INSTALL_TYPE="${1#--install-type=}"
+            if [ -z "$INSTALL_TYPE" ]; then fail "--install-type requires 'local' or 'docker'"; exit 1; fi
+            shift ;;
+        --hermes-container)
+            if [ "$#" -lt 2 ] || [ -z "$2" ]; then fail "--hermes-container requires a container name"; exit 1; fi
+            HERMES_CONTAINER="$2"; shift 2 ;;
+        --hermes-container=*)
+            HERMES_CONTAINER="${1#--hermes-container=}"
+            if [ -z "$HERMES_CONTAINER" ]; then fail "--hermes-container requires a container name"; exit 1; fi
+            shift ;;
         *) fail "Unknown option: $1"; exit 1 ;;
     esac
 done
+
+case "${INSTALL_TYPE}" in
+    local|docker) ;;
+    *)
+        fail "Invalid --install-type '${INSTALL_TYPE}' — use 'local' or 'docker'"
+        exit 1
+        ;;
+esac
+
+if [ -n "${HERMES_CONTAINER}" ]; then
+    case "${HERMES_CONTAINER}" in
+        -*|*[!A-Za-z0-9_.-]*)
+            fail "Invalid --hermes-container name '${HERMES_CONTAINER}' — use only letters, numbers, '_', '.' and '-' (cannot start with '-')"
+            exit 1
+            ;;
+    esac
+fi
+
+if [ "${INSTALL_TYPE}" = "docker" ] && [ -z "${HERMES_CONTAINER}" ]; then
+    fail "--install-type docker requires --hermes-container <name> (or HERMES_CONTAINER=<name>)"
+    exit 1
+fi
 
 # Restrict to a safe charset — PROFILE_NAME becomes a directory component
 # below, so reject anything that could escape ~/.hermes/profiles/.
@@ -181,9 +219,35 @@ fi
 # `command -v hermes` - the Icarus plugin, the facts provider, the state.db
 # repair and the gateway. All of those warned, the run still ended with
 # "installed successfully", and nothing had been enabled.
+hermes_available() {
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        [ -n "${HERMES_BIN:-}" ]
+    else
+        command -v hermes >/dev/null 2>&1
+    fi
+}
+
+hermes_cmd() {
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        docker exec -i "${HERMES_CONTAINER}" hermes "$@"
+    else
+        hermes "$@"
+    fi
+}
+
 resolve_hermes_cli() {
-    local candidate dir
+    local candidate dir running
     HERMES_BIN=""
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        if [ -z "${HERMES_CONTAINER:-}" ]; then
+            return 1
+        fi
+        running="$(docker inspect -f '{{.State.Running}}' "${HERMES_CONTAINER}" 2>/dev/null || echo false)"
+        [ "${running}" = "true" ] || return 1
+        docker exec "${HERMES_CONTAINER}" hermes --version >/dev/null 2>&1 || return 1
+        HERMES_BIN="docker:${HERMES_CONTAINER}"
+        return 0
+    fi
     if command -v hermes >/dev/null 2>&1; then
         HERMES_BIN="$(command -v hermes)"
     else
@@ -205,7 +269,13 @@ resolve_hermes_cli() {
 }
 
 if resolve_hermes_cli; then
-    ok "Hermes Agent CLI found (${HERMES_BIN})"
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        ok "Hermes Agent CLI found in Docker container (${HERMES_CONTAINER})"
+    else
+        ok "Hermes Agent CLI found (${HERMES_BIN})"
+    fi
+elif [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+    fail "Hermes Agent CLI not reachable in Docker container '${HERMES_CONTAINER:-}' - ensure the container is running and contains 'hermes'"
 else
     fail "Hermes Agent CLI not found - Icarus, the facts provider, the session repair and the gateway are skipped; fix it and re-run: export PATH=\"\$HOME/.local/bin:\$PATH\""
     info "Looked for 'hermes' on PATH, in ${HOME}/.local/bin, ${HERMES_HOME}/bin and ${HERMES_HOME}/hermes-agent/venv/bin"
@@ -456,7 +526,16 @@ if venv is not None:
 ' "${HERMES_AGENT_ROOT}" 2>/dev/null || true)"
 fi
 
-if [ -n "${GEN_VENV}" ] && [ -x "${GEN_VENV}/bin/python" ]; then
+if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+    if [ -n "${HERMES_CONTAINER:-}" ] && docker exec "${HERMES_CONTAINER}" python3 -c "import requests, fastembed" >/dev/null 2>&1; then
+        ok "Python dependencies already importable in container (${HERMES_CONTAINER})"
+    elif [ -n "${HERMES_CONTAINER:-}" ] && docker exec "${HERMES_CONTAINER}" python3 -m pip install --quiet --break-system-packages requests fastembed >/dev/null 2>&1 \
+         && docker exec "${HERMES_CONTAINER}" python3 -c "import requests, fastembed" >/dev/null 2>&1; then
+        ok "Python dependencies installed in container (${HERMES_CONTAINER})"
+    else
+        warn "Could not verify/install requests and fastembed inside container '${HERMES_CONTAINER:-}' — run: docker exec ${HERMES_CONTAINER:-<container>} python3 -m pip install --break-system-packages requests fastembed"
+    fi
+elif [ -n "${GEN_VENV}" ] && [ -x "${GEN_VENV}/bin/python" ]; then
     info "Hermes runtime environment: ${GEN_VENV} (store interpreter ${STORE_PY} left untouched)"
     if install_requirements "${GEN_VENV}/bin/python" "Hermes runtime (plugin, context enhancer)" "generation" "${HERMES_MODULES}"; then
         :
@@ -493,11 +572,11 @@ banner "Phase 4: Database Setup"
 # sessions and messages. Only a file that already has session tables is
 # checked: one with only Memory OS tables is initialised by Hermes itself.
 STATE_DB_FILE="${HERMES_HOME}/state.db"
-if command -v hermes >/dev/null 2>&1 && [ -f "${STATE_DB_FILE}" ] \
+if hermes_available && [ -f "${STATE_DB_FILE}" ] \
    && python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); sys.exit(0 if c.execute("select 1 from sqlite_master where name=\"messages\"").fetchone() else 1)' "${STATE_DB_FILE}" 2>/dev/null; then
-    if hermes sessions repair --check-only >/dev/null 2>&1; then
+    if hermes_cmd sessions repair --check-only >/dev/null 2>&1; then
         ok "Hermes session database opens cleanly"
-    elif hermes sessions repair </dev/null >/dev/null 2>&1; then
+    elif hermes_cmd sessions repair </dev/null >/dev/null 2>&1; then
         ok "Hermes session database repaired (a backup copy was kept next to it)"
     else
         warn "Hermes session database does not open cleanly — run: hermes sessions repair"
@@ -536,8 +615,8 @@ fi
 # Hermes 0.21+ copies plugins as opt-in. Without this step, `hermes plugins
 # list` shows icarus as "not enabled" and the hooks never run. --no-allow-tool-override
 # skips the TTY prompt so curl|bash stays non-interactive.
-if command -v hermes >/dev/null 2>&1; then
-    if hermes plugins enable icarus --no-allow-tool-override >/dev/null 2>&1; then
+if hermes_available; then
+    if hermes_cmd plugins enable icarus --no-allow-tool-override >/dev/null 2>&1; then
         ok "Icarus plugin enabled"
     else
         warn "Icarus copied but not enabled — run: hermes plugins enable icarus"
@@ -562,18 +641,18 @@ memory_provider() {  # memory.provider from config.yaml ("" when unset)
     awk '/^memory:/{m=1;next} m&&/^[^[:space:]#]/{m=0} m&&/^[[:space:]]+provider:/{sub(/^[[:space:]]+provider:[[:space:]]*/,"");sub(/[[:space:]]*#.*/,"");gsub(/["\047]/,"");print;exit}' "${HERMES_HOME}/config.yaml"
 }
 
-if command -v hermes >/dev/null 2>&1; then
+if hermes_available; then
     CURRENT_PROVIDER="$(memory_provider)"
     case "${CURRENT_PROVIDER}" in
         ""|none|null|None|"~")
             if [ -d "${HERMES_HOME}/plugins/holographic" ]; then
-                hermes plugins enable holographic >/dev/null 2>&1 || true
+                hermes_cmd plugins enable holographic >/dev/null 2>&1 || true
             else
-                hermes plugins install holographic --yes-deps --enable </dev/null >/dev/null 2>&1 || true
+                hermes_cmd plugins install holographic --yes-deps --enable </dev/null >/dev/null 2>&1 || true
             fi
-            hermes config set memory.provider holographic >/dev/null 2>&1 || true
+            hermes_cmd config set memory.provider holographic >/dev/null 2>&1 || true
             if [ -d "${HERMES_HOME}/plugins/holographic" ] && [ "$(memory_provider)" = "holographic" ]; then
-                hermes config set plugins.hermes-memory-store.auto_extract true >/dev/null 2>&1 || true
+                hermes_cmd config set plugins.hermes-memory-store.auto_extract true >/dev/null 2>&1 || true
                 ok "Fact provider installed and active (holographic, auto_extract on)"
             else
                 warn "Fact provider not installed — run: hermes plugins install holographic --enable"
@@ -609,8 +688,13 @@ CE_DEST="${HERMES_HOME}/scripts/context_enhancer.py"
 
 if [ -f "${CE_SRC}" ]; then
     mkdir -p "${HERMES_HOME}/scripts"
-    ln -sf "${CE_SRC}" "${CE_DEST}"
-    ok "context_enhancer.py symlinked to ${CE_DEST}"
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        cp -f "${CE_SRC}" "${CE_DEST}"
+        ok "context_enhancer.py copied to ${CE_DEST} (Docker install)"
+    else
+        ln -sf "${CE_SRC}" "${CE_DEST}"
+        ok "context_enhancer.py symlinked to ${CE_DEST}"
+    fi
 else
     fail "${CE_SRC} not found"
     exit 1
@@ -627,8 +711,13 @@ RED_DEST="${HERMES_HOME}/scripts/redaction.py"
 
 if [ -f "${RED_SRC}" ]; then
     mkdir -p "${HERMES_HOME}/scripts"
-    ln -sf "${RED_SRC}" "${RED_DEST}"
-    ok "redaction.py symlinked to ${RED_DEST}"
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        cp -f "${RED_SRC}" "${RED_DEST}"
+        ok "redaction.py copied to ${RED_DEST} (Docker install)"
+    else
+        ln -sf "${RED_SRC}" "${RED_DEST}"
+        ok "redaction.py symlinked to ${RED_DEST}"
+    fi
 else
     warn "${RED_SRC} not found — the Icarus hook's [sessions] keyword layer stays off without ${RED_DEST}"
 fi
@@ -1026,7 +1115,13 @@ add_env "ICARUS_EXTRACTION_MODEL" "deepseek/deepseek-v4-flash"
 # environment or from the Compose env file a previous run wrote (see
 # worker_value above), so replacing them here cannot undo a choice made on the
 # command line.
-host_reachable() { printf '%s' "${1//host.docker.internal/127.0.0.1}"; }
+host_reachable() {
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        printf '%s' "$1"
+    else
+        printf '%s' "${1//host.docker.internal/127.0.0.1}"
+    fi
+}
 set_env_reported "EMBEDDING_API_BASE" "$(host_reachable "${EMBEDDING_API_BASE}")"
 set_env_reported "EMBEDDING_MODEL" "${EMBEDDING_MODEL}"
 if [ -n "${EMBEDDING_API_KEY}" ]; then
@@ -1094,9 +1189,14 @@ add_env "LLM_BACKEND" "${LLM_BACKEND}"
 add_env "OLLAMA_BASE_URL" "$(host_reachable "${OLLAMA_BASE_URL}")"
 add_env "OLLAMA_MODEL" "${OLLAMA_MODEL}"
 add_env "HERMES_AGENT_NAME" "${PROFILE_NAME:-hermes}"
-add_env "QDRANT_URL" "http://127.0.0.1:${QDRANT_HOST_PORT}"
+if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+    add_env "QDRANT_URL" "http://host.docker.internal:${QDRANT_HOST_PORT}"
+    add_env "REDIS_HOST" "host.docker.internal"
+else
+    add_env "QDRANT_URL" "http://127.0.0.1:${QDRANT_HOST_PORT}"
+    add_env "REDIS_HOST" "127.0.0.1"
+fi
 set_env "QDRANT_API_KEY" "${QDRANT_KEY}"
-add_env "REDIS_HOST" "127.0.0.1"
 add_env "REDIS_PORT" "${REDIS_HOST_PORT}"
 add_env "WIKI_ROOT" "${VAULT_PATH}/wiki"
 add_env "WORKER_WIKI_ROOT" "/wiki"
@@ -1148,7 +1248,9 @@ fi
 # ──────────────────────────────────────────────────────────────────────────────
 banner "Phase 10: Gateway"
 
-if command -v hermes >/dev/null 2>&1; then
+if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+    info "Hermes is running in Docker (${HERMES_CONTAINER}) — restart it to pick up changes: docker restart ${HERMES_CONTAINER}"
+elif command -v hermes >/dev/null 2>&1; then
     # `hermes gateway restart` on an installation without a gateway *service*
     # starts the gateway in the foreground and never returns, which used to hang
     # this script before it printed its summary. Only a real service is
@@ -1182,7 +1284,11 @@ if [ "${FAIL}" -eq 0 ]; then
     echo -e "  ${GREEN}${BOLD}✅ Memory OS installed successfully!${NC}"
     echo ""
     echo "  To verify:"
-    echo "    • hermes plugins list → icarus enabled"
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        echo "    • docker exec ${HERMES_CONTAINER} hermes plugins list → icarus enabled"
+    else
+        echo "    • hermes plugins list → icarus enabled"
+    fi
     echo "    • docker compose -f docker/docker-compose.yml --env-file ${DOCKER_ENV_FILE} -p ${COMPOSE_PROJECT_NAME} ps → 3 services (redis, qdrant, worker)"
     echo "    • fabric_brief()    → fabric entries (initially empty)"
     echo "    • qdrant_search()   → semantic search (requires populated wiki)"
