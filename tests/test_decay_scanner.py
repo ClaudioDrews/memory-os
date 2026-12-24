@@ -102,6 +102,19 @@ class DecayScannerTests(unittest.TestCase):
         self.assertEqual(report["stale_human"], 1)
         self.assertEqual(report["archived"], 1)
 
+    def test_naive_null_timestamps_and_null_confidence_do_not_crash_scan(self):
+        naive_old = (datetime.now(timezone.utc) - timedelta(days=400)).replace(tzinfo=None).isoformat()
+        report, _posted, _out, _alerts = self.run_scan([
+            point("h_naive", "human", 400, last_accessed_at=naive_old),
+            point("a_naive", "ai", 400, last_accessed_at=naive_old, confidence_score=0.5),
+            point("a_null_ts", "ai", 400, last_accessed_at=None, confidence_score=None),
+            point("a_null_conf", "ai", 400, confidence_score=None),
+        ])
+        self.assertEqual(report["scanned"], 4)
+        self.assertEqual(report["stale_human"], 1)
+        self.assertEqual(report["archived"], 1)
+        self.assertEqual(report["alerted"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

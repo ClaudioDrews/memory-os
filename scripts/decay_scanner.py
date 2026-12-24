@@ -53,35 +53,49 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_iso_utc(value: object) -> datetime | None:
+    """Parse an ISO timestamp into a timezone-aware UTC datetime, or return None."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def calculate_decay_score(last_accessed_at: str, importance_score: float) -> float:
     """
     Calcula decay exponencial: score = exp(-ln(2) * age_days / half_life).
     Chunks mais importantes persistem mais (half-lives maiores).
     """
-    try:
-        last = datetime.fromisoformat(last_accessed_at.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
+    last = _parse_iso_utc(last_accessed_at)
+    if last is None:
         # Se timestamp inválido, assumir now (não decaiu ainda)
         return 1.0
-    
+
     now = datetime.now(timezone.utc)
-    age_days = max(0, (now - last).total_seconds() / 86400)
-    
+    age_days_val = max(0.0, (now - last).total_seconds() / 86400)
+
     # Correção: half-life MAIOR para chunks mais importantes
     if importance_score >= 0.3:
         half_life = 90  # chunks médio/alto → 90 dias
     else:
         half_life = 30  # chunks baixo → 30 dias
-    
-    decay_score = math.exp(-math.log(2) * age_days / half_life)
+
+    decay_score = math.exp(-math.log(2) * age_days_val / half_life)
     return decay_score
 
 
 def age_days(last_accessed_at: str) -> float:
     """Idade em dias de um timestamp ISO; 0.0 quando inválido."""
-    try:
-        last = datetime.fromisoformat(last_accessed_at.replace("Z", "+00:00"))
-    except (ValueError, TypeError):
+    last = _parse_iso_utc(last_accessed_at)
+    if last is None:
         return 0.0
     return max(0.0, (datetime.now(timezone.utc) - last).total_seconds() / 86400)
 
@@ -227,8 +241,11 @@ def main():
         except (TypeError, ValueError):
             importance_score = 0.5
         archived = payload.get("archived", False)
-        last_accessed_at = payload.get("last_accessed_at", payload.get("created_at", now_iso()))
-        confidence_score = payload.get("confidence_score", 1.0)
+        last_accessed_at = payload.get("last_accessed_at") or payload.get("created_at") or now_iso()
+        try:
+            confidence_score = float(payload.get("confidence_score", 1.0))
+        except (TypeError, ValueError):
+            confidence_score = 1.0
         
         # Skip: já arquivado
         if archived:
