@@ -10,6 +10,12 @@
 # Or, if you already cloned the repo:
 #   bash setup.sh [--profile <name>] [--install-type local|docker] [--hermes-container <name>]
 #
+# Docker mode requires a shared Hermes home mounted at the same absolute
+# path and membership in the Compose project default network. If missing,
+# setup prints the network connect command after creating the stack. Attach
+# the trusted Hermes container, persist that network in its deployment, then
+# rerun setup. Host cron uses the loopback ports, not Compose DNS.
+#
 # What this script does:
 #   1. Checks prerequisites (Docker, Python, Hermes)
 #   2. Clones the repo (if needed)
@@ -155,6 +161,14 @@ fi
 QDRANT_HOST_PORT="${QDRANT_HOST_PORT:-6333}"
 REDIS_HOST_PORT="${REDIS_HOST_PORT:-6379}"
 COMPOSE_PROJECT_NAME="${COMPOSE_PROJECT_NAME:-memory-os-${PROFILE_NAME:-default}}"
+if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+    for port in "${QDRANT_HOST_PORT}" "${REDIS_HOST_PORT}"; do
+        if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+            fail "Docker cron requires numeric host ports in the range 1-65535"
+            exit 1
+        fi
+    done
+fi
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -686,10 +700,19 @@ banner "Phase 5b: Context Enhancer"
 CE_SRC="${REPO_DIR}/scripts/context_enhancer.py"
 CE_DEST="${HERMES_HOME}/scripts/context_enhancer.py"
 
+# Never write through a symlink left by an earlier local installation.
+copy_helper() {
+    if [ -L "$2" ]; then
+        unlink "$2"
+    fi
+    cp -f "$1" "$2"
+}
+
 if [ -f "${CE_SRC}" ]; then
     mkdir -p "${HERMES_HOME}/scripts"
     if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
-        cp -f "${CE_SRC}" "${CE_DEST}"
+        copy_helper "${REPO_DIR}/scripts/hermes_env.py" "${HERMES_HOME}/scripts/hermes_env.py"
+        copy_helper "${CE_SRC}" "${CE_DEST}"
         ok "context_enhancer.py copied to ${CE_DEST} (Docker install)"
     else
         ln -sf "${CE_SRC}" "${CE_DEST}"
@@ -712,7 +735,7 @@ RED_DEST="${HERMES_HOME}/scripts/redaction.py"
 if [ -f "${RED_SRC}" ]; then
     mkdir -p "${HERMES_HOME}/scripts"
     if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
-        cp -f "${RED_SRC}" "${RED_DEST}"
+        copy_helper "${RED_SRC}" "${RED_DEST}"
         ok "redaction.py copied to ${RED_DEST} (Docker install)"
     else
         ln -sf "${RED_SRC}" "${RED_DEST}"
@@ -947,6 +970,16 @@ fi
 # Return to repo directory
 cd "${REPO_DIR}"
 
+# Redis and Qdrant publish only on host loopback. A bridge container must
+# share the project network to resolve their internal service names.
+if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+    stack_network="${COMPOSE_PROJECT_NAME}_default"
+    if ! docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "${HERMES_CONTAINER}" | grep -Fxq -- "${stack_network}"; then
+        fail "Attach Hermes to the stack network and rerun setup: docker network connect ${stack_network} ${HERMES_CONTAINER}"
+        exit 1
+    fi
+fi
+
 # ──────────────────────────────────────────────────────────────────────────────
 # Phase 7b: Scheduled jobs (wiki watcher, decay, dedup report)
 # ──────────────────────────────────────────────────────────────────────────────
@@ -959,7 +992,13 @@ banner "Phase 7b: Scheduled jobs"
 install_cron() {  # <marker name> <schedule> <script and args> <log name> <label>
     local marker="# memory-os $1"
     [ -n "${PROFILE_NAME}" ] && marker="${marker} (${PROFILE_NAME})"
-    local entry="$2 cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" python3 scripts/$3 >> \"${HERMES_HOME}/logs/$4\" 2>&1"
+    # The watcher, decay and dedup processes run on the host. Explicit
+    # environment variables win over the container's shared profile .env.
+    local endpoints=""
+    if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
+        endpoints="QDRANT_URL=http://127.0.0.1:${QDRANT_HOST_PORT} REDIS_HOST=127.0.0.1 REDIS_PORT=${REDIS_HOST_PORT} "
+    fi
+    local entry="$2 cd \"${REPO_DIR}\" && HERMES_HOME=\"${HERMES_HOME}\" ${endpoints}python3 scripts/$3 >> \"${HERMES_HOME}/logs/$4\" 2>&1"
     # Every copy of this job's marker and every line that runs this job's script
     # is dropped, wherever it sits, and exactly one marker and one entry are
     # appended at the end: a changed schedule, a moved repository, an edited
@@ -1190,14 +1229,15 @@ add_env "OLLAMA_BASE_URL" "$(host_reachable "${OLLAMA_BASE_URL}")"
 add_env "OLLAMA_MODEL" "${OLLAMA_MODEL}"
 add_env "HERMES_AGENT_NAME" "${PROFILE_NAME:-hermes}"
 if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
-    add_env "QDRANT_URL" "http://host.docker.internal:${QDRANT_HOST_PORT}"
-    add_env "REDIS_HOST" "host.docker.internal"
+    set_env "QDRANT_URL" "http://qdrant:6333"
+    set_env "REDIS_HOST" "redis"
+    set_env "REDIS_PORT" "6379"
 else
     add_env "QDRANT_URL" "http://127.0.0.1:${QDRANT_HOST_PORT}"
     add_env "REDIS_HOST" "127.0.0.1"
+    add_env "REDIS_PORT" "${REDIS_HOST_PORT}"
 fi
 set_env "QDRANT_API_KEY" "${QDRANT_KEY}"
-add_env "REDIS_PORT" "${REDIS_HOST_PORT}"
 add_env "WIKI_ROOT" "${VAULT_PATH}/wiki"
 add_env "WORKER_WIKI_ROOT" "/wiki"
 add_env "REDIS_PASSWORD" "${REDIS_PW}"
