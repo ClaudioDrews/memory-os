@@ -175,7 +175,7 @@ class DockerPreflightTests(unittest.TestCase):
         self.assertIn('FAIL_COUNT=0', out)
         self.assertIn('inspect -f {{.State.Running}} hermes-app', log)
         self.assertIn('exec hermes-app hermes --version', log)
-        self.assertIn('exec -i hermes-app hermes plugins list', log)
+        self.assertRegex(log, r'(?m)^exec -i -e HERMES_HOME=.+/hermes hermes-app hermes plugins list$')
 
     def test_stopped_container_fails_preflight(self):
         proc, out, _ = run_preflight_docker(running=False, hermes_ok=True, container='hermes-app')

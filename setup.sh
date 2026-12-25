@@ -243,7 +243,11 @@ hermes_available() {
 
 hermes_cmd() {
     if [ "${INSTALL_TYPE:-local}" = "docker" ]; then
-        docker exec -i "${HERMES_CONTAINER}" hermes "$@"
+        if [ -n "${HERMES_HOME:-}" ]; then
+            docker exec -i -e "HERMES_HOME=${HERMES_HOME}" "${HERMES_CONTAINER}" hermes "$@"
+        else
+            docker exec -i "${HERMES_CONTAINER}" hermes "$@"
+        fi
     else
         hermes "$@"
     fi
