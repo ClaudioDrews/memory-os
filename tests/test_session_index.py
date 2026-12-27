@@ -238,6 +238,35 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("segunda pergunta", point.payload["text"])
         self.assertIn("resposta", point.payload["text"])
 
+        # The next scheduled recheck must still see the answer to both questions.
+        again = await si.index_sessions(self.qdrant, now=NOW + 1600)
+        self.assertEqual(again["reindexed"], 0)
+        self.qdrant.delete.assert_not_called()
+        self.assertEqual(self.embed.await_count, 1)
+
+    async def test_recheck_follows_edits_within_a_group_of_questions(self):
+        make_state_db(self.db, [
+            ("s1", "user", "primeira", NOW - 3000),
+            ("s1", "assistant", "  ", NOW - 2990),
+            ("s1", "user", "segunda", NOW - 2980),
+            ("s1", "assistant", "resposta", NOW - 2970),
+            ("s1", "user", "outra pergunta", NOW - 2900),
+            ("s1", "assistant", "outra resposta", NOW - 2890),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE messages SET content = 'editada' WHERE id = 3")
+        con.commit()
+        con.close()
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["reindexed"], 1)
+        point = self.upserted()[-1]
+        self.assertEqual(point.id, si.point_id("s1", 1))
+        self.assertIn("editada", point.payload["text"])
+        self.assertIn("resposta", point.payload["text"])
+        self.assertNotIn("outra", point.payload["text"])
+        self.qdrant.delete.assert_not_called()
+
     async def test_unanswered_exchange_is_given_up_after_the_ttl(self):
         make_state_db(self.db, [("s1", "user", "pergunta abandonada", NOW - 3000)])
         with patch.object(si, "ORPHAN_TTL_SECONDS", 1000):
@@ -463,6 +492,8 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         make_state_db(self.db, [
             ("s1", "user", "pergunta", NOW - 3000),
             ("s1", "assistant", "resposta", NOW - 2990),
+            ("s1", "user", "outra pergunta", NOW - 2900),
+            ("s1", "assistant", "outra resposta", NOW - 2890),
         ])
         await si.index_sessions(self.qdrant, now=NOW)
         point = self.upserted()[0]

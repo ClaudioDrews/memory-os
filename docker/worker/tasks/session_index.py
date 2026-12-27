@@ -186,12 +186,12 @@ def sessions_continuing_after(db_path: str, last_id: int) -> set[str]:
         con.close()
 
 
-def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int) -> list[dict] | None:
+def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int, recent: dict) -> list[dict] | None:
     """The rows of one exchange, read again to notice an edit.
 
-    The question and every active reply before the next question of the
-    session, in the shape read_messages returns. None when the question itself
-    is gone (prune_stale_points removes its point).
+    Include follow-up questions until the first nonempty reply, just as
+    build_exchanges does. Never borrow an already indexed exchange if the
+    original reply was removed. Return None when the first question is gone.
     """
     cols = _columns(con, "messages")
     session_cols = _columns(con, "sessions")
@@ -199,25 +199,23 @@ def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int) -
     title = "s.title" if join and "title" in session_cols else "NULL"
     active = "AND COALESCE(m.active, 1) = 1" if "active" in cols else ""
     select = f"SELECT m.id, m.session_id, m.role, m.content, m.timestamp, {title} AS title FROM messages m {join}"
-    question = con.execute(
-        f"{select} WHERE m.id = ? AND m.session_id = ? AND m.role = 'user' {active}",
-        (user_id, session_id),
-    ).fetchone()
-    if question is None:
-        return None
-    nxt = con.execute(
-        f"""SELECT MIN(m.id) FROM messages m
-            WHERE m.session_id = ? AND m.role = 'user' AND m.id > ? {active}""",
-        (session_id, user_id),
-    ).fetchone()[0]
-    replies = con.execute(
+    rows = []
+    answered = False
+    for row in con.execute(
         f"""{select}
-            WHERE m.session_id = ? AND m.role = 'assistant' AND m.id > ? {active}
-              AND (? IS NULL OR m.id < ?)
+            WHERE m.session_id = ? AND m.role IN ('user', 'assistant') AND m.id >= ? {active}
             ORDER BY m.id""",
-        (session_id, user_id, nxt, nxt),
-    ).fetchall()
-    return [dict(question), *(dict(r) for r in replies)]
+        (session_id, user_id),
+    ):
+        if not rows and (row["id"] != user_id or row["role"] != "user"):
+            return None
+        if row["role"] == "user":
+            if rows and (answered or point_id(session_id, row["id"]) in recent):
+                break
+        elif (row["content"] or "").strip():
+            answered = True
+        rows.append(dict(row))
+    return rows or None
 
 
 def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_SECONDS) -> list[dict]:
@@ -397,7 +395,7 @@ async def recheck_recent_exchanges(qdrant: AsyncQdrantClient, state: dict, now: 
                     and isinstance(entry.get("session_id"), str) and isinstance(entry.get("digest"), str)):
                 recent.pop(key)
                 continue
-            rows = read_exchange_rows(con, entry["session_id"], entry["user_id"])
+            rows = read_exchange_rows(con, entry["session_id"], entry["user_id"], recent)
             if rows is None:
                 continue  # the question is gone: prune_stale_points removes the point
             exchange = build_exchanges(rows, now, settle_seconds=0)[0]
