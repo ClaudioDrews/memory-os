@@ -28,6 +28,7 @@ def connection():
     con.row_factory = sqlite3.Row
     con.execute('CREATE TABLE IF NOT EXISTS files (source TEXT PRIMARY KEY, hash TEXT, vector_hash TEXT)')
     con.execute('CREATE TABLE IF NOT EXISTS chunks (id TEXT PRIMARY KEY, source TEXT, text TEXT)')
+    con.execute('CREATE TABLE IF NOT EXISTS pending_vectors (source TEXT, id TEXT, PRIMARY KEY(source,id))')
     con.execute('CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(id UNINDEXED, source UNINDEXED, text)')
     return con
 
@@ -135,6 +136,12 @@ def sources():
             yield label + '/' + rel.as_posix(), p
 
 
+def _vector_ids(con, source):
+    return {row[0] for row in con.execute(
+        'SELECT id FROM chunks WHERE source=? UNION ALL SELECT id FROM pending_vectors WHERE source=?',
+        (source, source))}
+
+
 def sync(lexical_only=False, limit=None):
     """Checkpoint only completed writes. A second unchanged run performs zero embeddings."""
     DATA.mkdir(parents=True, exist_ok=True)
@@ -172,7 +179,7 @@ def sync(lexical_only=False, limit=None):
                         vectors = []
                         for i in range(0, len(chunks), 16):
                             vectors.extend(embed(chunks[i:i+16]))
-                        previous = {r[0] for r in con.execute('SELECT id FROM chunks WHERE source=?', (source,))}
+                        previous = _vector_ids(con, source)
                         if vector_store is None:
                             vector_store = stack.enter_context(vector_client())
                         with contextlib.nullcontext(vector_store) as q:
@@ -190,6 +197,12 @@ def sync(lexical_only=False, limit=None):
                         # Stop a failing API from being called for the whole corpus.
                         break
                 with con:
+                    # A lexical-only edit replaces the chunk list without touching Qdrant.
+                    # Retain the last vectorized IDs until a successful vector sync.
+                    if lexical_only and old and old['vector_hash']:
+                        con.execute('INSERT OR IGNORE INTO pending_vectors SELECT source,id FROM chunks WHERE source=?', (source,))
+                    elif not lexical_only:
+                        con.execute('DELETE FROM pending_vectors WHERE source=?', (source,))
                     con.execute('DELETE FROM chunks WHERE source=?', (source,))
                     con.execute('DELETE FROM chunks_fts WHERE source=?', (source,))
                     con.executemany('INSERT INTO chunks VALUES (?,?,?)', zip(ids,[source]*len(ids),chunks))
@@ -204,14 +217,14 @@ def sync(lexical_only=False, limit=None):
                 for row in list(con.execute('SELECT source FROM files')):
                     if row['source'] in seen:
                         continue
-                    ids = [r[0] for r in con.execute('SELECT id FROM chunks WHERE source=?', (row['source'],))]
+                    ids = list(_vector_ids(con, row['source']))
                     if ids:
                         if vector_store is None:
                             vector_store = stack.enter_context(vector_client())
                         with contextlib.nullcontext(vector_store) as q:
                             q.delete(COLLECTION, points_selector=PointIdsList(points=ids), wait=True)
                     with con:
-                        for table in ['files','chunks','chunks_fts']:
+                        for table in ['files','chunks','chunks_fts','pending_vectors']:
                             con.execute('DELETE FROM '+table+' WHERE source=?',(row['source'],))
                     stats['deleted'] += 1
         finally:
