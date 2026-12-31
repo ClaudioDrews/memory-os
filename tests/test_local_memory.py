@@ -25,6 +25,36 @@ class LocalMemoryTests(unittest.TestCase):
         con=memory.connection()
         self.assertEqual(con.execute('SELECT count(*) FROM files').fetchone()[0],0);con.close()
 
+    def test_vector_cleanup_after_lexical_only_edits(self):
+        path = self.root / 'wiki/a.md'
+        path.write_text('original ' * 800)
+        with patch.object(memory, 'prefetch'), patch.object(
+            memory, 'embed', side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+        ):
+            self.assertGreater(memory.sync()['vectors'], 1)
+            path.write_text('short revision')
+            self.assertEqual(memory.sync(lexical_only=True)['indexed'], 1)
+            path.write_text('another revision')
+            self.assertEqual(memory.sync(lexical_only=True)['indexed'], 1)
+            self.assertEqual(memory.sync()['vectors'], 1)
+            with memory.vector_client() as client:
+                points, _ = client.scroll(memory.COLLECTION)
+                self.assertEqual([point.payload['text'] for point in points], ['another revision'])
+
+    def test_deleted_source_after_lexical_edit_clears_previous_vectors(self):
+        path = self.root / 'wiki/a.md'
+        path.write_text('original ' * 800)
+        with patch.object(memory, 'prefetch'), patch.object(
+            memory, 'embed', side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+        ):
+            self.assertGreater(memory.sync()['vectors'], 1)
+            path.write_text('short revision')
+            self.assertEqual(memory.sync(lexical_only=True)['indexed'], 1)
+            path.unlink()
+            self.assertEqual(memory.sync()['deleted'], 1)
+            with memory.vector_client() as client:
+                self.assertEqual(client.count(memory.COLLECTION).count, 0)
+
     def test_vectors_retry_replace_and_delete_in_local_store(self):
         with patch.object(memory,'prefetch'),patch.object(memory,'embed',side_effect=lambda texts:[[0.1,0.2,0.3] for _ in texts]):
             self.assertEqual(memory.sync()['vectors'],1)
