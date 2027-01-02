@@ -22,7 +22,11 @@ searches that collection at recall time.
   which every exchange is indexed, plus the content hash of each exchange
   indexed above it, so an unchanged exchange is never embedded twice.
 - The most recently indexed exchanges are read again each run, so a reply
-  edited after its exchange was indexed replaces the stale point.
+  edited after its exchange was indexed replaces the stale point. Indexed
+  boundaries also protect rows replayed above a waiting checkpoint.
+- Old state can recover its boundary from the corresponding indexed payload.
+  If that payload is missing or invalid, the ambiguous exchange is not
+  rechecked. Fresh rows are still scanned as before if no boundary is known.
 - Tool messages, tool-call-only assistant turns and inactive (compacted or
   deleted) rows are skipped.
 - Points of a conversation that left state.db (deleted, rewound, hidden or
@@ -91,9 +95,10 @@ def _load_state(path: str) -> dict:
             "checkpoint": int(data.get("checkpoint", 0)),
             "open": dict(data.get("open", {})),
             "recent": dict(data.get("recent", {})),
+            "boundaries": dict(data.get("boundaries", {})),
         }
     except (OSError, ValueError, TypeError):
-        return {"checkpoint": 0, "open": {}, "recent": {}}
+        return {"checkpoint": 0, "open": {}, "recent": {}, "boundaries": {}}
 
 
 def _save_state(path: str, state: dict) -> None:
@@ -186,12 +191,71 @@ def sessions_continuing_after(db_path: str, last_id: int) -> set[str]:
         con.close()
 
 
-def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int) -> list[dict] | None:
-    """The rows of one exchange, read again to notice an edit.
+def _valid_boundary(key: str, entry: dict) -> bool:
+    return (isinstance(entry, dict) and type(entry.get("user_id")) is int
+            and type(entry.get("last_id")) is int and entry["last_id"] >= entry["user_id"]
+            and isinstance(entry.get("session_id"), str)
+            and key == point_id(entry["session_id"], entry["user_id"]))
 
-    The question and every active reply before the next question of the
-    session, in the shape read_messages returns. None when the question itself
-    is gone (prune_stale_points removes its point).
+
+def _remember_boundary(boundaries: dict, key: str, exchange: dict) -> None:
+    # Do not shrink an original interval after an edit or deletion.
+    previous = boundaries.get(key, {})
+    boundaries[key] = {
+        "session_id": exchange["session_id"],
+        "user_id": exchange["user_id"],
+        "last_id": max(previous.get("last_id", 0), exchange["last_id"]),
+    }
+
+
+async def _recover_boundaries(qdrant: AsyncQdrantClient, state: dict) -> None:
+    """Migrate old state from the indexed payload, never from mutable rows."""
+    boundaries = state["boundaries"]
+    for key, entry in list(boundaries.items()):
+        if not _valid_boundary(key, entry):
+            boundaries.pop(key)
+    missing = sorted((state["recent"].keys() | state["open"].keys()) - boundaries.keys())
+    for start in range(0, len(missing), _PRUNE_CHUNK):
+        keys = missing[start:start + _PRUNE_CHUNK]
+        records = await qdrant.retrieve(
+            collection_name=SESSION_COLLECTION, ids=keys,
+            with_payload=["session_id", "user_message_id", "last_message_id"],
+            with_vectors=False,
+        )
+        for record in records:
+            key = str(record.id)
+            if key not in keys:
+                continue
+            payload = record.payload
+            if not isinstance(payload, dict):
+                continue
+            entry = {"session_id": payload.get("session_id"),
+                     "user_id": payload.get("user_message_id"),
+                     "last_id": payload.get("last_message_id")}
+            recent = state["recent"].get(key)
+            if not _valid_boundary(key, entry):
+                continue
+            if recent is not None and (not isinstance(recent, dict)
+                    or recent.get("session_id") != entry["session_id"]
+                    or recent.get("user_id") != entry["user_id"]):
+                continue
+            boundaries[key] = entry
+
+    # A legacy point may already have been extended into a later indexed
+    # exchange. A separately validated start takes precedence over that end.
+    ordered = sorted(boundaries.values(), key=lambda v: (v["session_id"], v["user_id"]))
+    for previous, following in zip(ordered, ordered[1:]):
+        if previous["session_id"] == following["session_id"]:
+            previous["last_id"] = min(previous["last_id"], following["user_id"] - 1)
+
+
+def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int, last_id: int,
+                       next_start: int | None = None) -> list[dict] | None:
+    """Read an indexed exchange again without borrowing a newer question.
+
+    Its original membership fence survives deleted replies. Assistant
+    continuations can still extend it until the next user message.
+    Return None when the first question is gone.
     """
     cols = _columns(con, "messages")
     session_cols = _columns(con, "sessions")
@@ -199,40 +263,59 @@ def read_exchange_rows(con: sqlite3.Connection, session_id: str, user_id: int) -
     title = "s.title" if join and "title" in session_cols else "NULL"
     active = "AND COALESCE(m.active, 1) = 1" if "active" in cols else ""
     select = f"SELECT m.id, m.session_id, m.role, m.content, m.timestamp, {title} AS title FROM messages m {join}"
-    question = con.execute(
-        f"{select} WHERE m.id = ? AND m.session_id = ? AND m.role = 'user' {active}",
-        (user_id, session_id),
-    ).fetchone()
-    if question is None:
-        return None
-    nxt = con.execute(
-        f"""SELECT MIN(m.id) FROM messages m
-            WHERE m.session_id = ? AND m.role = 'user' AND m.id > ? {active}""",
-        (session_id, user_id),
-    ).fetchone()[0]
-    replies = con.execute(
+    rows = []
+    for row in con.execute(
         f"""{select}
-            WHERE m.session_id = ? AND m.role = 'assistant' AND m.id > ? {active}
-              AND (? IS NULL OR m.id < ?)
+            WHERE m.session_id = ? AND m.role IN ('user', 'assistant') AND m.id >= ? {active}
             ORDER BY m.id""",
-        (session_id, user_id, nxt, nxt),
-    ).fetchall()
-    return [dict(question), *(dict(r) for r in replies)]
+        (session_id, user_id),
+    ):
+        if not rows and (row["id"] != user_id or row["role"] != "user"):
+            return None
+        if next_start is not None and row["id"] >= next_start:
+            break
+        if row["role"] == "user" and row["id"] > last_id:
+            break
+        rows.append(dict(row))
+    return rows or None
 
 
-def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_SECONDS) -> list[dict]:
+def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_SECONDS,
+                    boundaries: dict | None = None) -> list[dict]:
     """Group rows into exchanges; mark each one closed or still open."""
     by_session: dict[str, list[dict]] = {}
     for row in rows:
         by_session.setdefault(row["session_id"], []).append(row)
 
+    by_boundary: dict[str, list[tuple[int, int]]] = {}
+    for entry in (boundaries or {}).values():
+        by_boundary.setdefault(entry["session_id"], []).append((entry["user_id"], entry["last_id"]))
+
     exchanges = []
     for session_id, items in by_session.items():
+        intervals = iter(sorted(by_boundary.get(session_id, [])))
+        interval = next(intervals, None)
+        indexed_starts = {start for start, _ in by_boundary.get(session_id, [])}
         current = None
         for row in items:
+            while interval is not None and row["id"] > interval[1]:
+                interval = next(intervals, None)
+            inside = interval is not None and interval[0] <= row["id"]
+            # A batch/checkpoint or deletion can leave only the interior of an
+            # indexed exchange visible. It must not acquire a new point id.
+            if inside and row["id"] != interval[0] and (current is None or current["user_id"] != interval[0]):
+                if current is not None:
+                    current["closed"] = True
+                    current["closed_by_user"] = True
+                    exchanges.append(current)
+                    current = None
+                continue
             content = (row.get("content") or "").strip()
             if row["role"] == "user":
-                if current is not None and not current["assistant"]:
+                if current is not None and (
+                        (inside and current["user_id"] == interval[0])
+                        or (not current["assistant"] and current["user_id"] not in indexed_starts and not inside)
+                ):
                     # A second question before any reply belongs to the same
                     # exchange: the answer that follows then covers both, and
                     # the first question is not lost when the exchange settles.
@@ -242,6 +325,7 @@ def build_exchanges(rows: list[dict], now: float, settle_seconds: int = SETTLE_S
                     continue
                 if current is not None:
                     current["closed"] = True
+                    current["closed_by_user"] = True
                     exchanges.append(current)
                 current = {
                     "session_id": session_id,
@@ -377,48 +461,76 @@ async def prune_stale_points(qdrant: AsyncQdrantClient, db_path: str) -> int:
         con.close()
 
 
-async def recheck_recent_exchanges(qdrant: AsyncQdrantClient, state: dict, now: float) -> tuple[int, int]:
+async def recheck_recent_exchanges(qdrant: AsyncQdrantClient, state: dict, now: float) -> tuple[int, int, bool]:
     """Re-index the recently indexed exchanges whose rows changed since.
 
     The checkpoint only moves forward, so a reply edited after its exchange
     was indexed is never read again. The most recent exchanges (RECHECK_MAX)
     are read again each run: an edited one is embedded and upserted again,
-    one that lost every reply is removed. Returns (reindexed, removed).
+    one that lost every reply is removed. Returns (reindexed, removed,
+    deferred_crossing), where the final flag means replay cannot yet advance.
     """
     recent = state["recent"]
-    if not recent:
-        return 0, 0
+    boundaries = state["boundaries"]
+    # An indexed interval may straddle the global checkpoint while its first
+    # question has already fallen outside the bounded recent window. Its
+    # interior rows are deliberately not regrouped by the fresh scan; recheck
+    # it here using the outstanding digest until the checkpoint crosses it.
+    entries = dict(recent)
+    crossing = set()
+    for key, digest in state["open"].items():
+        boundary = boundaries.get(key)
+        if boundary and boundary["user_id"] <= state["checkpoint"] < boundary["last_id"]:
+            crossing.add(key)
+            if key not in entries:
+                entries[key] = {"digest": digest, "session_id": boundary["session_id"], "user_id": boundary["user_id"]}
+    if not entries:
+        return 0, 0, False
     reindexed = removed = 0
+    deferred_crossing = False
+    ordered = sorted(boundaries.items(), key=lambda item: (item[1]["session_id"], item[1]["user_id"]))
+    next_starts = {key: following["user_id"] for (key, current), (_, following) in zip(ordered, ordered[1:])
+                   if current["session_id"] == following["session_id"]}
     con = sqlite3.connect(f"file:{STATE_DB_PATH}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
-        for key, entry in list(recent.items()):
+        for key, entry in entries.items():
             if not (isinstance(entry, dict) and isinstance(entry.get("user_id"), int)
                     and isinstance(entry.get("session_id"), str) and isinstance(entry.get("digest"), str)):
-                recent.pop(key)
+                recent.pop(key, None)
                 continue
-            rows = read_exchange_rows(con, entry["session_id"], entry["user_id"])
+            boundary = boundaries.get(key)
+            if (boundary is None or boundary["session_id"] != entry["session_id"]
+                    or boundary["user_id"] != entry["user_id"]):
+                logger.warning("Session index: cannot recover original boundary for %s; skipping recheck", key)
+                continue
+            rows = read_exchange_rows(con, entry["session_id"], entry["user_id"], boundary["last_id"], next_starts.get(key))
             if rows is None:
                 continue  # the question is gone: prune_stale_points removes the point
-            exchange = build_exchanges(rows, now, settle_seconds=0)[0]
+            exchange = build_exchanges(rows, now, settle_seconds=0, boundaries={key: boundary})[0]
             if not exchange["assistant"]:
                 await qdrant.delete(collection_name=SESSION_COLLECTION, points_selector=[key], wait=True)
-                recent.pop(key)
+                recent.pop(key, None)
+                state["open"].pop(key, None)
                 removed += 1
                 continue
             text = exchange_text(exchange)
             digest = hashlib.sha256(text.encode()).hexdigest()[:16]
             if digest == entry["digest"]:
+                _remember_boundary(boundaries, key, exchange)
                 continue
             if reindexed >= MAX_EXCHANGES_PER_RUN:
-                break  # the rest waits for the next run
+                if key in crossing:
+                    deferred_crossing = True
+                continue  # the rest waits for the next run
             await _index_exchange(qdrant, key, exchange, text)
             entry["digest"] = digest
+            _remember_boundary(boundaries, key, exchange)
             state["open"][key] = digest
             reindexed += 1
     finally:
         con.close()
-    return reindexed, removed
+    return reindexed, removed, deferred_crossing
 
 
 async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) -> dict:
@@ -431,14 +543,22 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
     now = time.time() if now is None else now
     state = _load_state(SESSION_INDEX_STATE)
     await ensure_collection(qdrant, SESSION_COLLECTION)
+    await _recover_boundaries(qdrant, state)
     pruned = await prune_stale_points(qdrant, STATE_DB_PATH)
-    reindexed, _removed = await recheck_recent_exchanges(qdrant, state, now)
+    reindexed, _removed, deferred_crossing = await recheck_recent_exchanges(qdrant, state, now)
+    # Old releases can legitimately retain an open hash after deleting its
+    # point. Missing legacy metadata must not halt unrelated ingestion. In
+    # that case keep the old fresh-scan behavior rather than guess a fence.
+    missing_open = state["open"].keys() - state["boundaries"].keys()
+    if missing_open:
+        logger.warning("Session index: %d outstanding exchange boundaries unavailable; fresh scan uses legacy grouping", len(missing_open))
     rows = read_messages(STATE_DB_PATH, state["checkpoint"], READ_BATCH)
     if not rows:
         _save_state(SESSION_INDEX_STATE, state)
         return {"status": "idle", "indexed": 0, "reindexed": reindexed, "pruned": pruned}
 
-    exchanges = build_exchanges(rows, now)
+    boundaries = state["boundaries"]
+    exchanges = build_exchanges(rows, now, boundaries=boundaries)
     if len(rows) >= READ_BATCH:
         # The batch ends at rows[-1]["id"]. Every session that still has rows
         # after it was cut, whatever the id of its last row in the batch, so
@@ -455,7 +575,7 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
     indexed = skipped = 0
     open_hashes = state["open"]
     recent = state["recent"]
-    waiting = []  # user ids of exchanges to read again next run
+    waiting = [state["checkpoint"] + 1] if deferred_crossing else []  # user ids to read again
 
     for ex in exchanges:
         key = point_id(ex["session_id"], ex["user_id"])
@@ -463,6 +583,14 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
             waiting.append(ex["user_id"])
             continue
         if not ex["assistant"]:
+            # The fresh scan may cover an indexed exchange evicted from the
+            # recent recheck window while another session pins the checkpoint.
+            if key in boundaries and key in open_hashes:
+                await qdrant.delete(collection_name=SESSION_COLLECTION, points_selector=[key], wait=True)
+                open_hashes.pop(key)
+                recent.pop(key, None)
+            if key in boundaries and ex.get("closed_by_user"):
+                continue
             # Settled without a reply: nothing to index yet, but the answer may
             # still arrive. Holding the checkpoint below the question lets the
             # next run attach it; past the TTL the exchange is given up.
@@ -472,6 +600,7 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
         text = exchange_text(ex)
         digest = hashlib.sha256(text.encode()).hexdigest()[:16]
         if open_hashes.get(key) == digest:
+            _remember_boundary(boundaries, key, ex)
             skipped += 1
             continue
         if indexed + reindexed >= MAX_EXCHANGES_PER_RUN:
@@ -479,6 +608,7 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
             continue
         await _index_exchange(qdrant, key, ex, text)
         open_hashes[key] = digest
+        _remember_boundary(boundaries, key, ex)
         recent[key] = {"digest": digest, "session_id": ex["session_id"], "user_id": ex["user_id"]}
         indexed += 1
 
@@ -490,13 +620,17 @@ async def index_sessions(qdrant: AsyncQdrantClient, now: float | None = None) ->
     else:
         new_checkpoint = max(state["checkpoint"], rows[-1]["id"])
     keep = {point_id(ex["session_id"], ex["user_id"]) for ex in exchanges if ex["user_id"] > new_checkpoint}
+    keep.update(k for k, boundary in boundaries.items() if boundary["last_id"] > new_checkpoint)
     if len(recent) > RECHECK_MAX:
-        newest = sorted(recent, key=lambda k: recent[k]["user_id"])[-RECHECK_MAX:]
+        newest = sorted(recent, key=lambda k: recent[k]["user_id"])[-RECHECK_MAX:] if RECHECK_MAX > 0 else []
         recent = {k: recent[k] for k in newest}
+    open_hashes = {k: v for k, v in open_hashes.items() if k in keep}
     state = {
         "checkpoint": new_checkpoint,
-        "open": {k: v for k, v in open_hashes.items() if k in keep},
+        "open": open_hashes,
         "recent": recent,
+        "boundaries": {k: v for k, v in boundaries.items()
+                       if k in recent or v["last_id"] > new_checkpoint},
     }
     _save_state(SESSION_INDEX_STATE, state)
     logger.info(
