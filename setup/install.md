@@ -375,7 +375,7 @@ is closed: a later user message follows a reply in its session, or its last
 message is 10 minutes old. One that settles without a reply waits for it (up to
 `SESSION_INDEX_ORPHAN_TTL_SECONDS`, 7 days), so a late answer is indexed with
 its question. Consecutive questions before a reply stay together when the
-worker checks for edits. An edited reply replaces the stale copy, and a conversation
+worker checks for edits; an edited reply replaces the stale copy, and a conversation
 deleted, hidden or archived in Hermes leaves the index. Settings, in the
 Compose env: `SESSION_INDEX_ENABLED` (1; 0 turns it off),
 `SESSION_INDEX_SETTLE_SECONDS` (600), `SESSION_INDEX_MAX_PER_RUN` (200). In

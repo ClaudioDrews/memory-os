@@ -4,6 +4,7 @@ The worker indexes Hermes conversations (state.db) into a Qdrant collection;
 Icarus searches it with the same query embedding it uses for the wiki.
 """
 import os
+import json
 from pathlib import Path
 import sqlite3
 import sys
@@ -487,6 +488,311 @@ class IndexTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(texts), 2)
         self.assertTrue(all("EDITADA" in t for t in texts))
         self.assertTrue(all("a0" not in t and "a1" not in t for t in texts))
+
+    async def test_deleted_reply_does_not_borrow_unindexed_exchange(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s1", "assistant", "a1", NOW - 2990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        q1 = self.upserted()[0].id
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM messages WHERE id = 2")
+        # The next question and answer exist but are not yet settled/indexed.
+        add_rows(self.db, [
+            ("s1", "user", "q2", NOW + 10),
+            ("s1", "assistant", "a2", NOW + 20),
+        ])
+        second = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(second["reindexed"], 0)
+        self.assertEqual(second["indexed"], 0)
+        self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"], [q1])
+        self.assertEqual(len(self.upserted()), 1)
+        await si.index_sessions(self.qdrant, now=NOW + 1000)
+        self.assertEqual([p.payload["text"] for p in self.upserted()],
+                         ["User: q1\nAssistant: a1", "User: q2\nAssistant: a2"])
+
+    async def test_replay_respects_deleted_exchange_boundary_while_checkpoint_waits(self):
+        make_state_db(self.db, [
+            ("s0", "user", "waiting", NOW - 3000),
+            ("s1", "user", "q1", NOW - 2990),
+            ("s1", "assistant", "a1", NOW - 2980),
+        ])
+        with patch.object(si, "RECHECK_MAX", 1):
+            first = await si.index_sessions(self.qdrant, now=NOW)
+            self.assertEqual(first["checkpoint"], 0)
+            with sqlite3.connect(self.db) as con:
+                con.execute("UPDATE messages SET active = 0 WHERE id = 3")
+            add_rows(self.db, [
+                ("s1", "user", "q2", NOW - 2000),
+                ("s1", "assistant", "a2", NOW - 1990),
+            ])
+            second = await si.index_sessions(self.qdrant, now=NOW + 60)
+            self.assertEqual(second["checkpoint"], 0)
+            self.assertEqual(second["reindexed"], 0)
+            self.assertEqual(second["indexed"], 1)
+            self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"],
+                             [si.point_id("s1", 2)])
+            self.assertEqual([p.payload["text"] for p in self.upserted()],
+                             ["User: q1\nAssistant: a1", "User: q2\nAssistant: a2"])
+            self.qdrant.delete.reset_mock()
+            third = await si.index_sessions(self.qdrant, now=NOW + 120)
+            self.assertEqual(third["checkpoint"], 0)
+            self.assertEqual(third["indexed"], 0)
+            self.assertEqual(third["reindexed"], 0)
+            self.qdrant.delete.assert_not_called()
+            add_rows(self.db, [("s0", "assistant", "late answer", NOW + 130)])
+            fourth = await si.index_sessions(self.qdrant, now=NOW + 1000)
+            self.assertEqual(fourth["checkpoint"], 6)
+            self.assertEqual(fourth["indexed"], 1)
+            self.assertEqual([p.payload["text"] for p in self.upserted()],
+                             ["User: q1\nAssistant: a1", "User: q2\nAssistant: a2",
+                              "User: waiting\nAssistant: late answer"])
+
+    async def test_recheck_legacy_state_recovers_original_boundary_from_point(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s1", "assistant", "a1", NOW - 2990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        first = self.upserted()[0]
+        state = json.loads(Path(self.state_file).read_text())
+        state.pop("boundaries", None)
+        Path(self.state_file).write_text(json.dumps(state))
+        self.qdrant.retrieve.return_value = [Mock(id=first.id, payload=first.payload)]
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM messages WHERE id = 2")
+        add_rows(self.db, [
+            ("s1", "user", "q2", NOW - 2000),
+            ("s1", "assistant", "a2", NOW - 1990),
+        ])
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["reindexed"], 0)
+        self.assertEqual(result["indexed"], 1)
+        self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"], [first.id])
+        self.assertEqual(self.upserted()[-1].payload["text"], "User: q2\nAssistant: a2")
+
+    async def test_legacy_recent_only_missing_or_mismatched_skips_unsafe_recheck(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 2990),
+            ("s1", "assistant", "a1", NOW - 2980),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        first = self.upserted()[0]
+        state = json.loads(Path(self.state_file).read_text())
+        self.assertEqual(state["open"], {})
+        state.pop("boundaries", None)
+        Path(self.state_file).write_text(json.dumps(state))
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM messages WHERE id = 2")
+        for records in ([],
+                        [Mock(id=first.id, payload={**first.payload, "last_message_id": "2"})],
+                        [Mock(id=first.id, payload={**first.payload, "session_id": "wrong"})],
+                        [Mock(id=si.point_id("s2", 1), payload=first.payload)]):
+            with self.subTest(records=records):
+                self.qdrant.retrieve.return_value = records
+                result = await si.index_sessions(self.qdrant, now=NOW + 60)
+                self.assertEqual(result["reindexed"], 0)
+                self.assertEqual(len(self.upserted()), 1)
+                self.qdrant.delete.assert_not_called()
+        add_rows(self.db, [
+            ("s1", "user", "q2", NOW - 2000),
+            ("s1", "assistant", "a2", NOW - 1990),
+        ])
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["indexed"], 1)
+        self.assertEqual(self.upserted()[-1].payload["text"], "User: q2\nAssistant: a2")
+        self.qdrant.delete.assert_not_called()
+        self.qdrant.retrieve.return_value = [Mock(id=first.id, payload=first.payload)]
+        await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"], [first.id])
+
+    async def test_legacy_open_hash_for_deleted_point_does_not_halt_ingestion(self):
+        make_state_db(self.db, [
+            ("s0", "user", "waiting", NOW - 10),
+            ("s1", "user", "q1", NOW - 3000),
+            ("s1", "assistant", "a1", NOW - 2990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        first = self.upserted()[0]
+        state = json.loads(Path(self.state_file).read_text())
+        # The old worker can delete the point from Qdrant and remove it from
+        # recent, while retaining its hash in open behind a pinned checkpoint.
+        state.pop("boundaries", None)
+        state["recent"].pop(first.id)
+        self.assertIn(first.id, state["open"])
+        Path(self.state_file).write_text(json.dumps(state))
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM messages WHERE id = 3")
+            con.execute("INSERT INTO sessions VALUES (?, ?)", ("s2", "title s2"))
+        add_rows(self.db, [
+            ("s2", "user", "q2", NOW - 2000),
+            ("s2", "assistant", "a2", NOW - 1990),
+            ("s0", "assistant", "late", NOW + 10),
+        ])
+        self.qdrant.retrieve.return_value = []
+        with patch.object(si, "ORPHAN_TTL_SECONDS", 100), self.assertLogs(si.logger, level="WARNING") as logs:
+            result = await si.index_sessions(self.qdrant, now=NOW + 1000)
+        self.assertIn("fresh scan uses legacy grouping", " ".join(logs.output))
+        self.assertEqual(result["checkpoint"], 6)
+        self.assertEqual([p.payload["text"] for p in self.upserted()],
+                         ["User: q1\nAssistant: a1", "User: waiting\nAssistant: late",
+                          "User: q2\nAssistant: a2"])
+        self.assertEqual(json.loads(Path(self.state_file).read_text())["open"], {})
+
+    async def test_missing_later_question_does_not_attach_its_reply_to_prior_point(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s1", "assistant", "a1", NOW - 2990),
+            ("s1", "user", "q2", NOW - 2000),
+            ("s1", "assistant", "a2", NOW - 1990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM messages WHERE id = 3")
+        self.qdrant.scroll.return_value = ([Mock(id=p.id, payload=p.payload)
+                                            for p in self.upserted()], None)
+        result = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(result["pruned"], 1)
+        self.assertEqual(result["reindexed"], 0)
+        self.assertEqual(len(self.upserted()), 2)
+
+    async def test_checkpoint_inside_indexed_group_does_not_make_another_point(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s0", "user", "waiting", NOW - 2990),
+            ("s1", "user", "followup", NOW - 2980),
+            ("s1", "assistant", "a1", NOW - 2970),
+            ("s1", "user", "q2", NOW - 2960),
+            ("s1", "assistant", "a2", NOW - 2950),
+        ])
+        with patch.object(si, "RECHECK_MAX", 1), patch.object(si, "READ_BATCH", 6):
+            first = await si.index_sessions(self.qdrant, now=NOW)
+            self.assertEqual(first["checkpoint"], 1)
+            self.assertEqual(first["indexed"], 2)
+            second = await si.index_sessions(self.qdrant, now=NOW + 60)
+            self.assertEqual(second["checkpoint"], 1)
+            self.assertEqual(second["indexed"], 0)
+            self.assertEqual(second["reindexed"], 0)
+        self.assertEqual([p.id for p in self.upserted()], [si.point_id("s1", 1), si.point_id("s1", 5)])
+
+    async def test_crossing_group_evicted_from_recent_is_removed_with_deleted_reply(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s0", "user", "waiting", NOW - 2990),
+            ("s1", "user", "followup", NOW - 2980),
+            ("s1", "assistant", "a1", NOW - 2970),
+            ("s1", "user", "q2", NOW - 2960),
+            ("s1", "assistant", "a2", NOW - 2950),
+        ])
+        with patch.object(si, "RECHECK_MAX", 1):
+            first = await si.index_sessions(self.qdrant, now=NOW)
+            self.assertEqual(first["checkpoint"], 1)
+            state = json.loads(Path(self.state_file).read_text())
+            q1 = si.point_id("s1", 1)
+            self.assertNotIn(q1, state["recent"])
+            self.assertIn(q1, state["open"])
+            with sqlite3.connect(self.db) as con:
+                con.execute("DELETE FROM messages WHERE id = 4")
+            result = await si.index_sessions(self.qdrant, now=NOW + 60)
+            self.assertEqual(result["indexed"], 0)
+            self.assertEqual(result["reindexed"], 0)
+            self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"], [q1])
+            self.qdrant.delete.reset_mock()
+            await si.index_sessions(self.qdrant, now=NOW + 120)
+            self.qdrant.delete.assert_not_called()
+        self.assertEqual([p.id for p in self.upserted()], [q1, si.point_id("s1", 5)])
+
+    async def test_crossing_group_retained_when_recheck_budget_is_exhausted(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s0", "user", "waiting", NOW - 2990),
+            ("s1", "user", "followup", NOW - 2980),
+            ("s1", "assistant", "a1", NOW - 2970),
+            ("s1", "user", "q2", NOW - 2960),
+            ("s1", "assistant", "a2", NOW - 2950),
+        ])
+        with patch.object(si, "RECHECK_MAX", 1):
+            await si.index_sessions(self.qdrant, now=NOW)
+            q1 = si.point_id("s1", 1)
+            with sqlite3.connect(self.db) as con:
+                con.execute("UPDATE messages SET content = 'new a1' WHERE id = 4")
+                con.execute("UPDATE messages SET content = 'new a2' WHERE id = 6")
+            with patch.object(si, "MAX_EXCHANGES_PER_RUN", 1), patch.object(si, "ORPHAN_TTL_SECONDS", 1):
+                second = await si.index_sessions(self.qdrant, now=NOW + 60)
+                self.assertEqual(second["checkpoint"], 1)
+                self.assertEqual(second["reindexed"], 1)
+                self.assertIn(q1, json.loads(Path(self.state_file).read_text())["open"])
+                third = await si.index_sessions(self.qdrant, now=NOW + 120)
+                self.assertEqual(third["reindexed"], 1)
+                self.assertEqual(third["checkpoint"], 6)
+        self.assertEqual(self.upserted()[-1].id, q1)
+        self.assertEqual(self.upserted()[-1].payload["text"], "User: q1 followup\nAssistant: new a1")
+
+    async def test_deleted_first_question_does_not_reindex_remaining_group_members(self):
+        make_state_db(self.db, [
+            ("s0", "user", "waiting", NOW - 3000),
+            ("s1", "user", "q1", NOW - 2990),
+            ("s1", "user", "followup", NOW - 2980),
+            ("s1", "assistant", "a1", NOW - 2970),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        first = self.upserted()[0]
+        with sqlite3.connect(self.db) as con:
+            con.execute("UPDATE messages SET active = 0 WHERE id = 2")
+        self.qdrant.scroll.return_value = ([Mock(id=first.id, payload=first.payload)], None)
+        add_rows(self.db, [
+            ("s1", "user", "q2", NOW - 2000),
+            ("s1", "assistant", "a2", NOW - 1990),
+        ])
+        second = await si.index_sessions(self.qdrant, now=NOW + 60)
+        self.assertEqual(second["pruned"], 1)
+        self.assertEqual(second["indexed"], 1)
+        self.assertEqual(self.upserted()[-1].payload["text"], "User: q2\nAssistant: a2")
+        self.qdrant.scroll.return_value = ([], None)
+        with sqlite3.connect(self.db) as con:
+            con.execute("DELETE FROM messages WHERE id = 2")
+        third = await si.index_sessions(self.qdrant, now=NOW + 120)
+        self.assertEqual(third["indexed"], 0)
+        self.assertEqual([p.id for p in self.upserted()],
+                         [si.point_id("s1", 2), si.point_id("s1", 5)])
+
+    async def test_deleted_reply_of_evicted_recent_point_is_removed_during_replay(self):
+        make_state_db(self.db, [
+            ("s0", "user", "waiting", NOW - 3000),
+            ("s1", "user", "q1", NOW - 2990),
+            ("s1", "assistant", "a1", NOW - 2980),
+            ("s1", "user", "q2", NOW - 2970),
+            ("s1", "assistant", "a2", NOW - 2960),
+        ])
+        with patch.object(si, "RECHECK_MAX", 1):
+            await si.index_sessions(self.qdrant, now=NOW)
+            self.assertNotIn(si.point_id("s1", 2),
+                             json.loads(Path(self.state_file).read_text())["recent"])
+            with sqlite3.connect(self.db) as con:
+                con.execute("DELETE FROM messages WHERE id = 3")
+            result = await si.index_sessions(self.qdrant, now=NOW + 60)
+            self.assertEqual(result["indexed"], 0)
+            self.assertEqual(result["reindexed"], 0)
+            self.assertEqual(self.qdrant.delete.await_args.kwargs["points_selector"],
+                             [si.point_id("s1", 2)])
+            self.qdrant.delete.reset_mock()
+            await si.index_sessions(self.qdrant, now=NOW + 120)
+            self.qdrant.delete.assert_not_called()
+        self.assertEqual([p.id for p in self.upserted()], [si.point_id("s1", 2), si.point_id("s1", 4)])
+
+    async def test_late_assistant_turn_after_indexing_stays_with_original_question(self):
+        make_state_db(self.db, [
+            ("s1", "user", "q1", NOW - 3000),
+            ("s1", "assistant", "a1", NOW - 2990),
+        ])
+        await si.index_sessions(self.qdrant, now=NOW)
+        add_rows(self.db, [("s1", "assistant", "late continuation", NOW + 10)])
+        result = await si.index_sessions(self.qdrant, now=NOW + 1000)
+        self.assertEqual(result["reindexed"], 1)
+        self.assertEqual(result["indexed"], 0)
+        self.assertEqual(self.upserted()[-1].id, si.point_id("s1", 1))
+        self.assertEqual(self.upserted()[-1].payload["text"], "User: q1\nAssistant: a1 late continuation")
 
     async def test_exchange_that_lost_its_reply_is_removed(self):
         make_state_db(self.db, [
