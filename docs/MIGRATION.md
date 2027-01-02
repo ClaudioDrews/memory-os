@@ -43,4 +43,6 @@ python scripts/local_memory.py sync --lexical-only
 python scripts/local_memory.py search 'your query'
 ```
 
+Lexical-only edits do not open Qdrant. The local index retains the IDs of previously embedded chunks so the next successful vector sync can remove obsolete points, even if a document was shortened or deleted between syncs.
+
 Set `MEMORY_OS_LOCAL_SEMANTIC_SEARCH=0` for strictly offline search. Vector sync is opt-in (`sync` without `--lexical-only`) and uses `EMBEDDING_API_BASE`, `EMBEDDING_MODEL`, `EMBEDDING_DIMS` and the appropriate API key. Model/dimension changes require a compatible vector index; do not silently reuse an incompatible collection.
